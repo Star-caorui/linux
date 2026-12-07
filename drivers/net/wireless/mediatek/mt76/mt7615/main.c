@@ -941,8 +941,26 @@ mt7615_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	struct mt76_txq *mtxq;
 	int ret = 0;
 
-	if (is_mt6833(&dev->mt76))
-		return -EOPNOTSUPP;
+	/*
+	 * MT6833: receive block ack sessions are mt76's reordering alone (the station record allows
+	 * A-MPDUs); transmit aggregation is not done yet.
+	 */
+	if (is_mt6833(&dev->mt76)) {
+		switch (action) {
+		case IEEE80211_AMPDU_RX_START:
+			mt7615_mutex_acquire(dev);
+			mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn, params->buf_size);
+			mt7615_mutex_release(dev);
+			return 0;
+		case IEEE80211_AMPDU_RX_STOP:
+			mt7615_mutex_acquire(dev);
+			mt76_rx_aggr_stop(&dev->mt76, &msta->wcid, tid);
+			mt7615_mutex_release(dev);
+			return 0;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
 
 	if (!txq)
 		return -EINVAL;
