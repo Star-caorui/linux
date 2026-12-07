@@ -213,6 +213,18 @@
 		ranges;
 
 		/*
+		 * The default CMA area, where cma=128M put it: below 4 GiB, for devices
+		 * that can only address 32 bits
+		 */
+		linux,cma {
+			compatible = "shared-dma-pool";
+			reusable;
+			size = <0 0x8000000>;
+			alloc-ranges = <0 0x40000000 0 0xc0000000>;
+			linux,cma-default;
+		};
+
+		/*
 		 * LK's devinfo, its copy of the efuse words (which read as zeros from the
 		 * normal world), at the offsets of the stock kernel's mtk-devinfo; whatever
 		 * starts the kernel puts the words in memory and gives this node its reg
