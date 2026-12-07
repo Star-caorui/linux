@@ -54,7 +54,6 @@
 /* connsys with A-die MT6631; the MT6635 one would be WIFI_RAM_CODE_soc2_2_1a_1.bin */
 #define MT6833_FIRMWARE_N9		"WIFI_RAM_CODE_soc2_2_1_1.bin"
 /* the board's calibration: nvdata's WIFI file without its 2-byte checksum */
-#define MT6833_NVRAM			"mt6833-wifi-nvram.bin"
 #define MT6833_NVRAM_SIZE		2048
 /* reply to CMD_ID_ACCESS_REG (0xc0) */
 #define MT6833_EVENT_ACCESS_REG		0x05

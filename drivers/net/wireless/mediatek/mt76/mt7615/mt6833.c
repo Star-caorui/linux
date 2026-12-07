@@ -9,18 +9,18 @@
  *   bring-up with the RF calibration. Wi-Fi itself sends nothing over WMT.
  * - No PCIe: no doorbell, no PCIe interrupt enable, no HIF2.
  * - Two of the RAM firmware's regions go straight into connsys' reserved memory (EMI).
- * - No efuse: the calibration is the board's NVRAM file (nvdata's WIFI), which the firmware
- *   takes whole in one command; the MAC address is in it.
+ * - No efuse: the calibration is the board's NVRAM (nvdata's WIFI), which the bootloader passes as
+ *   mediatek,nvram-data and the firmware takes whole in one command; the MAC address is in it.
  * - Receive descriptors carry a fifth word.
  */
 
 #include <linux/debugfs.h>
 #include <linux/dma-mapping.h>
-#include <linux/firmware.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_net.h>
 #include <linux/platform_device.h>
 #include <linux/soc/mediatek/mtk-connsys.h>
 #include "mt7615.h"
@@ -38,35 +38,32 @@ static struct mtk_connsys *mt6833_connsys(struct device *dev)
 	return cs;
 }
 
-/* from mt7615_init_hardware(), after the EEPROM defaults: the board's NVRAM and MAC address */
+/*
+ * from mt7615_init_hardware(), after the EEPROM defaults: the board's NVRAM, which the bootloader
+ * passes as mediatek,nvram-data, and its MAC address unless the tree gives one
+ */
 int mt6833_wmac_init(struct mt7615_dev *dev)
 {
 	struct device *pdev = dev->mt76.dev;
-	const struct firmware *fw;
-	int ret;
+	const void *nvram;
+	u8 mac[ETH_ALEN];
+	int len;
 
 	if (!is_mt6833(&dev->mt76))
 		return 0;
 
-	ret = request_firmware(&fw, MT6833_NVRAM, pdev);
-	if (ret) {
-		dev_warn(pdev, "no %s (%d): uncalibrated, random MAC address\n",
-			 MT6833_NVRAM, ret);
-		return 0;
-	}
-	if (fw->size < MT6833_NVRAM_SIZE) {
-		dev_warn(pdev, "%s: %zu bytes, expected %d\n", MT6833_NVRAM, fw->size,
+	nvram = of_get_property(pdev->of_node, "mediatek,nvram-data", &len);
+	if (!nvram || len != MT6833_NVRAM_SIZE) {
+		dev_warn(pdev, "no mediatek,nvram-data of %d bytes: uncalibrated\n",
 			 MT6833_NVRAM_SIZE);
-		release_firmware(fw);
 		return 0;
 	}
-	dev->nvram = devm_kmemdup(pdev, fw->data, MT6833_NVRAM_SIZE, GFP_KERNEL);
-	release_firmware(fw);
+	dev->nvram = devm_kmemdup(pdev, nvram, MT6833_NVRAM_SIZE, GFP_KERNEL);
 	if (!dev->nvram)
 		return -ENOMEM;
 
 	/* WIFI_CFG_PARAM_STRUCT: two version words, then the MAC address */
-	if (is_valid_ether_addr(dev->nvram + 4))
+	if (of_get_mac_address(pdev->of_node, mac) && is_valid_ether_addr(dev->nvram + 4))
 		ether_addr_copy(dev->mphy.macaddr, dev->nvram + 4);
 	return 0;
 }
