@@ -436,6 +436,36 @@ mt7615_init_wiphy(struct ieee80211_hw *hw)
 			IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
 }
 
+/*
+ * MT6833: what of MT7615's capabilities its radio does not have. LDPC: frames the AP codes with
+ * it do not arrive at all (on HT20, 40 and 80 against an iPhone, unicast data only got through
+ * with LDPC off), although MediaTek's driver advertises it; what the firmware needs to decode
+ * them is not found yet. 160 and 80+80 MHz: MT7615's alone. The bands are mt76's and, once
+ * registered, possibly mac80211's copies of them (VHT EXT NSS BW).
+ */
+void mt6833_cap_fixup(struct mt76_phy *mphy)
+{
+	struct wiphy *wiphy = mphy->hw->wiphy;
+	struct ieee80211_supported_band *sband[] = {
+		&mphy->sband_2g.sband, &mphy->sband_5g.sband,
+		wiphy->bands[NL80211_BAND_2GHZ], wiphy->bands[NL80211_BAND_5GHZ],
+	};
+	int i;
+
+	if (!is_mt6833(mphy->dev))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(sband); i++) {
+		if (!sband[i])
+			continue;
+		sband[i]->ht_cap.cap &= ~IEEE80211_HT_CAP_LDPC_CODING;
+		sband[i]->vht_cap.cap &= ~(IEEE80211_VHT_CAP_RXLDPC |
+					   IEEE80211_VHT_CAP_SHORT_GI_160 |
+					   IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK);
+	}
+}
+EXPORT_SYMBOL_GPL(mt6833_cap_fixup);
+
 static void
 mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
 {
@@ -450,6 +480,7 @@ mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
 	dev->mphy.hw->wiphy->available_antennas_rx = dev->mphy.chainmask;
 	dev->mphy.hw->wiphy->available_antennas_tx = dev->mphy.chainmask;
 	mt76_set_stream_caps(&dev->mphy, true);
+	mt6833_cap_fixup(&dev->mphy);
 }
 
 static void
@@ -463,6 +494,7 @@ mt7615_cap_dbdc_disable(struct mt7615_dev *dev)
 	dev->mphy.hw->wiphy->available_antennas_rx = dev->chainmask;
 	dev->mphy.hw->wiphy->available_antennas_tx = dev->chainmask;
 	mt76_set_stream_caps(&dev->mphy, true);
+	mt6833_cap_fixup(&dev->mphy);
 }
 
 u32 mt7615_reg_map(struct mt7615_dev *dev, u32 addr)

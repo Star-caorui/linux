@@ -1162,6 +1162,7 @@ mt7615_set_antenna(struct ieee80211_hw *hw, int radio_idx,
 	phy->mt76->chainmask = tx_ant;
 
 	mt76_set_stream_caps(phy->mt76, true);
+	mt6833_cap_fixup(phy->mt76);
 
 	mt7615_mutex_release(dev);
 

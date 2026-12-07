@@ -104,6 +104,8 @@ int mt7615_register_device(struct mt7615_dev *dev)
 				   ARRAY_SIZE(mt76_rates));
 	if (ret)
 		return ret;
+	/* registering sets the stream capabilities again, and mac80211 may copy the bands */
+	mt6833_cap_fixup(&dev->mphy);
 
 	ret = mt7615_thermal_init(dev);
 	if (ret)
