@@ -1885,6 +1885,9 @@ static void mt6833_mcu_fill_sta(struct mt7615_phy *phy, struct ieee80211_vif *vi
 		req.rx_highest = ht->mcs.rx_highest;
 		req.ht_cap = cpu_to_le16(ht->cap);
 		req.ampdu_param = ht->ampdu_factor | ht->ampdu_density << 2;
+		/* as gen4m has it (ucAmpduTx/ucAmpduRx, on by default) */
+		req.tx_ampdu = 1;
+		req.rx_ampdu = 1;
 	}
 	req.rts_policy = 3; /* RTS_POLICY_LEGACY */
 	req.tx_sgi = 1;
