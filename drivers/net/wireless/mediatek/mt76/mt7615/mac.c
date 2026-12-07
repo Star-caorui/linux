@@ -327,6 +327,20 @@ static int mt7615_reverse_frag0_hdr_trans(struct sk_buff *skb, u16 hdr_gap)
 	return 0;
 }
 
+static uint mt6833_rx_trace;
+module_param(mt6833_rx_trace, uint, 0644);
+MODULE_PARM_DESC(mt6833_rx_trace, "MT6833: log this many dropped and received frames");
+
+static int mt6833_rx_drop(struct mt7615_dev *dev, struct sk_buff *skb, int line)
+{
+	if (is_mt6833(&dev->mt76) && mt6833_rx_trace) {
+		mt6833_rx_trace--;
+		dev_info(dev->mt76.dev, "rx drop at line %d, %u bytes: %*ph\n", line, skb->len,
+			 min_t(int, skb->len, 64), skb->data);
+	}
+	return -EINVAL;
+}
+
 static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 {
 	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
@@ -366,11 +380,11 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 		phy_idx = -1;
 
 	if (rxd2 & MT_RXD2_NORMAL_AMSDU_ERR)
-		return -EINVAL;
+		return mt6833_rx_drop(dev, skb, __LINE__);
 
 	hdr_trans = rxd1 & MT_RXD1_NORMAL_HDR_TRANS;
 	if (hdr_trans && (rxd2 & MT_RXD2_NORMAL_CM))
-		return -EINVAL;
+		return mt6833_rx_drop(dev, skb, __LINE__);
 
 	/* ICV error or CCMP/BIP/WPI MIC error */
 	if (rxd2 & MT_RXD2_NORMAL_ICV_ERR)
@@ -407,7 +421,7 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 	remove_pad = rxd1 & MT_RXD1_NORMAL_HDR_OFFSET;
 
 	if (rxd2 & MT_RXD2_NORMAL_MAX_LEN_ERROR)
-		return -EINVAL;
+		return mt6833_rx_drop(dev, skb, __LINE__);
 
 	rxd += 4;
 	if (rxd0 & MT_RXD0_NORMAL_GROUP_4) {
@@ -420,7 +434,7 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 
 		rxd += 4;
 		if ((u8 *)rxd - skb->data >= skb->len)
-			return -EINVAL;
+			return mt6833_rx_drop(dev, skb, __LINE__);
 	}
 
 	if (rxd0 & MT_RXD0_NORMAL_GROUP_1) {
@@ -451,7 +465,7 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 		}
 		rxd += 4;
 		if ((u8 *)rxd - skb->data >= skb->len)
-			return -EINVAL;
+			return mt6833_rx_drop(dev, skb, __LINE__);
 	}
 
 	if (rxd0 & MT_RXD0_NORMAL_GROUP_2) {
@@ -474,7 +488,7 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 
 		rxd += 2;
 		if ((u8 *)rxd - skb->data >= skb->len)
-			return -EINVAL;
+			return mt6833_rx_drop(dev, skb, __LINE__);
 	}
 
 	if (rxd0 & MT_RXD0_NORMAL_GROUP_3) {
@@ -501,7 +515,7 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 	}
 
 	if (!mt7615_firmware_offload(dev) && chfreq != phy->chfreq)
-		return -EINVAL;
+		return mt6833_rx_drop(dev, skb, __LINE__);
 
 	mt7615_get_status_freq_info(dev, mphy, status, chfreq);
 	if (status->band == NL80211_BAND_5GHZ)
@@ -510,10 +524,10 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 		sband = &mphy->sband_2g.sband;
 
 	if (!test_bit(MT76_STATE_RUNNING, &mphy->state))
-		return -EINVAL;
+		return mt6833_rx_drop(dev, skb, __LINE__);
 
 	if (!sband->channels)
-		return -EINVAL;
+		return mt6833_rx_drop(dev, skb, __LINE__);
 
 	if (rxd0 & MT_RXD0_NORMAL_GROUP_3) {
 		u32 rxdg0 = le32_to_cpu(rxd[0]);
@@ -534,14 +548,14 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 		case MT_PHY_TYPE_HT:
 			status->encoding = RX_ENC_HT;
 			if (i > 31)
-				return -EINVAL;
+				return mt6833_rx_drop(dev, skb, __LINE__);
 			break;
 		case MT_PHY_TYPE_VHT:
 			status->nss = FIELD_GET(MT_RXV2_NSTS, rxdg1) + 1;
 			status->encoding = RX_ENC_VHT;
 			break;
 		default:
-			return -EINVAL;
+			return mt6833_rx_drop(dev, skb, __LINE__);
 		}
 		status->rate_idx = i;
 
@@ -558,7 +572,7 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 			status->bw = RATE_INFO_BW_160;
 			break;
 		default:
-			return -EINVAL;
+			return mt6833_rx_drop(dev, skb, __LINE__);
 		}
 
 		if (rxdg0 & MT_RXV1_HT_SHORT_GI)
@@ -578,7 +592,7 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 
 		rxd += 6;
 		if ((u8 *)rxd - skb->data >= skb->len)
-			return -EINVAL;
+			return mt6833_rx_drop(dev, skb, __LINE__);
 	}
 
 	amsdu_info = FIELD_GET(MT_RXD1_NORMAL_PAYLOAD_FORMAT, rxd1);
@@ -591,7 +605,7 @@ static int mt7615_mac_fill_rx(struct mt7615_dev *dev, struct sk_buff *skb)
 	hdr_gap = (u8 *)rxd - skb->data + 2 * remove_pad;
 	if (hdr_trans && ieee80211_has_morefrags(fc)) {
 		if (mt7615_reverse_frag0_hdr_trans(skb, hdr_gap))
-			return -EINVAL;
+			return mt6833_rx_drop(dev, skb, __LINE__);
 		hdr_trans = false;
 	} else {
 		int pad_start = 0;
@@ -1783,12 +1797,27 @@ void mt7615_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 		break;
 	case PKT_TYPE_NORMAL_MCU:
 	case PKT_TYPE_NORMAL:
+		u32 r1 = le32_to_cpu(rxd[1]), r2 = le32_to_cpu(rxd[2]);
+
 		if (!mt7615_mac_fill_rx(dev, skb)) {
+			if (is_mt6833(mdev) && mt6833_rx_trace) {
+				struct mt76_rx_status *st = (struct mt76_rx_status *)skb->cb;
+
+				mt6833_rx_trace--;
+				dev_info(mdev->dev, "rx ok rxd1 %08x rxd2 %08x %u bytes enc %d mode %d idx %d wcid %d: %*ph\n",
+					 r1, r2, skb->len, st->encoding, st->bw, st->rate_idx,
+					 st->wcid ? st->wcid->idx : -1, min_t(int, skb->len, 32), skb->data);
+			}
 			mt76_rx(&dev->mt76, q, skb);
 			return;
 		}
 		fallthrough;
 	default:
+		if (is_mt6833(mdev) && mt6833_rx_trace) {
+			mt6833_rx_trace--;
+			dev_info(mdev->dev, "rx free type %d flag %x q %d %u bytes: %*ph\n", type, flag, q,
+				 skb->len, min_t(int, skb->len, 16), skb->data);
+		}
 		dev_kfree_skb(skb);
 		break;
 	}
