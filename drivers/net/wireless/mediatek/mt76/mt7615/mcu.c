@@ -1904,6 +1904,11 @@ int mt6833_mcu_set_assoc(struct mt7615_phy *phy, struct ieee80211_vif *vif)
 	} __packed abort = {
 		.bss_idx = mvif->mt76.idx,
 	};
+	struct {
+		u8 bss_idx;
+		u8 ps_state;	/* 0: awake (CAM), 2: dynamic power save */
+		u8 rsv[2];
+	} __packed ps = {};
 	int ret;
 
 	if (vif->type != NL80211_IFTYPE_STATION)
@@ -1943,6 +1948,16 @@ int mt6833_mcu_set_assoc(struct mt7615_phy *phy, struct ieee80211_vif *vif)
 
 	ret = mt76_mcu_send_msg(mdev, MCU_CE_CMD(SET_BSS_CONNECTED), &conn, sizeof(conn),
 				false);
+	if (ret)
+		return ret;
+	/*
+	 * The power save profile, as gen4m sets it when it connects: mac80211 reports power save
+	 * (BSS_CHANGED_PS) only once the port is authorized, so nothing would tell the firmware
+	 * before. Awake until then.
+	 */
+	ps.bss_idx = mvif->mt76.idx;
+	ps.ps_state = vif->cfg.ps ? 2 : 0;
+	ret = mt76_mcu_send_msg(mdev, MCU_CE_CMD(SET_PS_PROFILE), &ps, sizeof(ps), false);
 	if (ret)
 		return ret;
 	mt6833_mcu_ch_privilege(phy, vif, false);
