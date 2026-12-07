@@ -643,8 +643,11 @@ static int btmtkconn_probe(struct serdev_device *serdev)
 	hdev->send = btmtkconn_send;
 	hdev->set_bdaddr = btmtkconn_set_bdaddr;
 	SET_HCIDEV_DEV(hdev, dev);
-	/* the factory address is in nvdata: user space sets it (btmgmt public-addr) */
-	hci_set_quirk(hdev, HCI_QUIRK_INVALID_BDADDR);
+	/*
+	 * The factory address is in nvdata, which the bootloader passes as local-bd-address.
+	 * Without it the controller comes up unconfigured, for user space to set an address.
+	 */
+	hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
 	/* switching Bluetooth off and on again brings back the firmware's placeholder address */
 	hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
 
