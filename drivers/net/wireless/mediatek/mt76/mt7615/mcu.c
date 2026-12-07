@@ -1697,6 +1697,87 @@ static u8 mt6833_phy_types(enum nl80211_band band, struct ieee80211_sta *sta)
 	return set;
 }
 
+/* gen4m's ENUM_PARAM_AUTH_MODE and ENUM_WEP_STATUS */
+#define MT6833_AUTH_OPEN		0
+#define MT6833_AUTH_WPA2		6
+#define MT6833_AUTH_WPA2_PSK		7
+#define MT6833_AUTH_WPA2_FT		8
+#define MT6833_AUTH_WPA2_FT_PSK		9
+#define MT6833_AUTH_WPA3_SAE		11
+#define MT6833_AUTH_WPA3_OWE		12
+#define MT6833_ENC_WEP			0
+#define MT6833_ENC_DISABLED		1
+#define MT6833_ENC_TKIP			4
+#define MT6833_ENC_CCMP			6
+#define MT6833_ENC_GCMP			8
+
+/*
+ * The firmware handles the port: with a protected BSS it passes the AP's EAPOL frames before
+ * the keys and expects the keys afterwards (mt6833_mcu_set_key()). Told the BSS is open, it
+ * drops the AP's unicast frames to the station from the start. Which AKM and cipher the
+ * station uses is not passed to drivers; the first of each the AP offers is what its RSN
+ * element starts with.
+ */
+static void mt6833_bss_security(struct ieee80211_bss_conf *conf, u8 *auth, u8 *enc)
+{
+	const struct element *rsn;
+	const u8 *p, *end;
+	u16 n;
+
+	*auth = MT6833_AUTH_OPEN;
+	*enc = MT6833_ENC_DISABLED;
+	if (!conf->bss || !(conf->bss->capability & WLAN_CAPABILITY_PRIVACY))
+		return;
+
+	*enc = MT6833_ENC_WEP;
+	rcu_read_lock();
+	rsn = ieee80211_bss_get_elem(conf->bss, WLAN_EID_RSN);
+	if (!rsn || rsn->datalen < 8)
+		goto out;
+	p = rsn->data + 6;		/* version, group cipher */
+	end = rsn->data + rsn->datalen;
+	n = get_unaligned_le16(p);
+	p += 2;
+	if (!n || p + 4 * n + 2 > end)
+		goto out;
+	switch (p[3]) {			/* the first pairwise cipher */
+	case 2:
+		*enc = MT6833_ENC_TKIP;
+		break;
+	case 8: case 9: case 10:
+		*enc = MT6833_ENC_GCMP;
+		break;
+	default:
+		*enc = MT6833_ENC_CCMP;
+		break;
+	}
+	p += 4 * n;
+	n = get_unaligned_le16(p);
+	p += 2;
+	*auth = MT6833_AUTH_WPA2_PSK;
+	if (!n || p + 4 > end)
+		goto out;
+	switch (p[3]) {			/* the first AKM */
+	case 1: case 5:
+		*auth = MT6833_AUTH_WPA2;
+		break;
+	case 3:
+		*auth = MT6833_AUTH_WPA2_FT;
+		break;
+	case 4:
+		*auth = MT6833_AUTH_WPA2_FT_PSK;
+		break;
+	case 8: case 9:
+		*auth = MT6833_AUTH_WPA3_SAE;
+		break;
+	case 18:
+		*auth = MT6833_AUTH_WPA3_OWE;
+		break;
+	}
+out:
+	rcu_read_unlock();
+}
+
 static void mt6833_mcu_fill_bss(struct mt7615_phy *phy, struct ieee80211_vif *vif,
 				struct ieee80211_sta *sta, bool connected,
 				struct mt6833_bss_info *reqp)
@@ -1712,9 +1793,6 @@ static void mt6833_mcu_fill_bss(struct mt7615_phy *phy, struct ieee80211_vif *vi
 		.ap_sta_idx = sta ? ((struct mt7615_sta *)sta->drv_priv)->wcid.idx : MT6833_WTBL_NONE,
 		.fixed_rate = cpu_to_le16(band == NL80211_BAND_2GHZ ? 0x0000 : 0x004b),
 		.non_ht_basic_phy = band == NL80211_BAND_2GHZ ? 1 : 3,
-		/* frames are protected by mac80211 for now: nothing for the firmware to hold back */
-		.auth_mode = 0,
-		.enc_status = 1,
 		.phy_types = mt6833_phy_types(band, sta),
 		.bmc_wlan_idx = mvif->sta.wcid.idx,
 		.wmm_set = mvif->mt76.wmm_idx,
@@ -1737,6 +1815,8 @@ static void mt6833_mcu_fill_bss(struct mt7615_phy *phy, struct ieee80211_vif *vi
 	req.op_rates = sta && sta->deflink.supp_rates[band] ?
 		       cpu_to_le16(mt6833_rate_set(sta->deflink.supp_rates[band], band)) :
 		       req.basic_rates;
+
+	mt6833_bss_security(conf, &req.auth_mode, &req.enc_status);
 
 	rlm->bss_idx = req.bss_idx;
 	rlm->band = band == NL80211_BAND_2GHZ ? 1 : 2;
@@ -1965,6 +2045,63 @@ int mt6833_mcu_set_assoc(struct mt7615_phy *phy, struct ieee80211_vif *vif)
 	return 0;
 }
 EXPORT_SYMBOL_GPL(mt6833_mcu_set_assoc);
+
+/*
+ * MT6833: keys go to the firmware (gen4m's CMD_ID_ADD_REMOVE_KEY), which writes them to the
+ * WTBL and opens the port: the pairwise key in the AP's entry, the group key in the BSS's
+ * broadcast entry (gen4m: secPrivacySeekForBcEntry()), both with the AP's address.
+ */
+int mt6833_mcu_set_key(struct mt7615_dev *dev, struct ieee80211_vif *vif,
+		       struct mt76_wcid *wcid, const u8 *peer,
+		       struct ieee80211_key_conf *key, bool add)
+{
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	bool pairwise = key->flags & IEEE80211_KEY_FLAG_PAIRWISE;
+	struct {
+		u8 add;
+		u8 tx_key;
+		u8 key_type;		/* 1: pairwise */
+		u8 authenticator;
+		u8 peer[ETH_ALEN];
+		u8 bss_idx;
+		u8 cipher;		/* gen4m's CIPHER_SUITE_* */
+		u8 key_id;
+		u8 key_len;
+		u8 wlan_idx;
+		u8 mgmt_protection;
+		u8 key[32];
+		u8 rsc[16];
+	} __packed req = {
+		.add = add,
+		.tx_key = pairwise,
+		.key_type = pairwise,
+		.bss_idx = mvif->mt76.idx,
+		.key_id = key->keyidx,
+		.wlan_idx = wcid->idx,
+	};
+
+	switch (key->cipher) {
+	case WLAN_CIPHER_SUITE_TKIP:
+		req.cipher = 2;
+		break;
+	case WLAN_CIPHER_SUITE_CCMP:
+		req.cipher = 4;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (key->keylen > sizeof(req.key))
+		return -EINVAL;
+	if (peer)
+		ether_addr_copy(req.peer, peer);
+	if (add) {
+		req.key_len = key->keylen;
+		memcpy(req.key, key->key, key->keylen);
+	}
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(ADD_REMOVE_KEY), &req, sizeof(req),
+				 false);
+}
 
 int mt6833_mcu_ch_privilege(struct mt7615_phy *phy, struct ieee80211_vif *vif,
 			    bool enable)

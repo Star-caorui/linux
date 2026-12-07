@@ -465,6 +465,9 @@ int mt7615_mcu_rdd_send_pattern(struct mt7615_dev *dev);
 int mt7615_mcu_fw_log_2_host(struct mt7615_dev *dev, u8 ctrl);
 int mt7615_mcu_set_channel_domain(struct mt7615_phy *phy);
 int mt6833_mcu_set_assoc(struct mt7615_phy *phy, struct ieee80211_vif *vif);
+int mt6833_mcu_set_key(struct mt7615_dev *dev, struct ieee80211_vif *vif,
+		       struct mt76_wcid *wcid, const u8 *peer,
+		       struct ieee80211_key_conf *key, bool add);
 int mt6833_mcu_ch_privilege(struct mt7615_phy *phy, struct ieee80211_vif *vif, bool enable);
 void mt6833_mac_set_rcfr(struct mt7615_dev *dev);
 bool mt6833_dbg_skip(struct mt7615_dev *dev, unsigned int bit);

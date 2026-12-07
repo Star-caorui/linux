@@ -412,9 +412,26 @@ static int mt7615_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
 		return -EOPNOTSUPP;
 
-	/* MT6833: keys through the firmware are not done yet; mac80211 protects the frames */
-	if (is_mt6833(&dev->mt76))
-		return -EOPNOTSUPP;
+	/* MT6833: TKIP and CCMP through the firmware; mac80211 protects the rest */
+	if (is_mt6833(&dev->mt76)) {
+		if (vif->type != NL80211_IFTYPE_STATION ||
+		    (key->cipher != WLAN_CIPHER_SUITE_TKIP &&
+		     key->cipher != WLAN_CIPHER_SUITE_CCMP))
+			return -EOPNOTSUPP;
+
+		mt7615_mutex_acquire(dev);
+		if (cmd == SET_KEY) {
+			*wcid_keyidx = idx;
+			mt76_wcid_key_setup(&dev->mt76, wcid, key);
+		} else if (idx == *wcid_keyidx) {
+			*wcid_keyidx = -1;
+			mt76_wcid_key_setup(&dev->mt76, wcid, NULL);
+		}
+		err = mt6833_mcu_set_key(dev, vif, wcid, sta ? sta->addr : vif->bss_conf.bssid,
+					 key, cmd == SET_KEY);
+		mt7615_mutex_release(dev);
+		return err;
+	}
 
 	/* fall back to sw encryption for unsupported ciphers */
 	switch (key->cipher) {
