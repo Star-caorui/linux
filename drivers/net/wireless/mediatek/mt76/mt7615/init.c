@@ -458,6 +458,12 @@ void mt6833_cap_fixup(struct mt76_phy *mphy)
 	for (i = 0; i < ARRAY_SIZE(sband); i++) {
 		if (!sband[i])
 			continue;
+		/*
+		 * No VHT for now: associated at 80 MHz, every frame sent wider than 20 MHz goes
+		 * unacknowledged (with HT at 40 MHz they get through), while receiving at 80 MHz
+		 * works. HT40 until the 80 MHz channel is right on the transmit side.
+		 */
+		sband[i]->vht_cap.vht_supported = false;
 		sband[i]->ht_cap.cap &= ~IEEE80211_HT_CAP_LDPC_CODING;
 		sband[i]->vht_cap.cap &= ~(IEEE80211_VHT_CAP_RXLDPC |
 					   IEEE80211_VHT_CAP_SHORT_GI_160 |
