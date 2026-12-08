@@ -706,6 +706,10 @@ mt7615_mac_tx_rate_val(struct mt7615_dev *dev,
 	return rateval;
 }
 
+static uint mt6833_tx_mode;
+module_param(mt6833_tx_mode, uint, 0644);
+MODULE_PARM_DESC(mt6833_tx_mode, "MT6833 unicast data TX mode: 0=WTBL, 1=OFDM, 2=HT, 3=VHT0, 4=TXD");
+
 int mt7615_mac_write_txwi(struct mt7615_dev *dev, __le32 *txwi,
 			  struct sk_buff *skb, struct mt76_wcid *wcid,
 			  struct ieee80211_sta *sta, int pid,
@@ -723,7 +727,7 @@ int mt7615_mac_write_txwi(struct mt7615_dev *dev, __le32 *txwi,
 	u32 val, sz_txd = is_mmio ? MT_TXD_SIZE : MT_USB_TXD_SIZE;
 	struct mt76_phy *mphy = &dev->mphy;
 	__le16 fc = hdr->frame_control;
-	int tx_count = 8;
+	int tx_count = is_mt6833(&dev->mt76) ? 12 : 8;
 	u16 seqno = 0;
 
 	if (vif) {
@@ -731,12 +735,18 @@ int mt7615_mac_write_txwi(struct mt7615_dev *dev, __le32 *txwi,
 
 		omac_idx = mvif->omac_idx;
 		wmm_idx = mvif->wmm_idx;
+	} else if (sta) {
+		struct mt7615_sta *msta = (struct mt7615_sta *)sta->drv_priv;
+
+		omac_idx = msta->vif->mt76.omac_idx;
+		wmm_idx = msta->vif->mt76.wmm_idx;
 	}
 
 	if (sta) {
 		struct mt7615_sta *msta = (struct mt7615_sta *)sta->drv_priv;
 
-		tx_count = msta->rate_count;
+		if (msta->rate_count)
+			tx_count = msta->rate_count;
 	}
 
 	if (phy_idx && dev->mt76.phys[MT_BAND1])
@@ -795,8 +805,28 @@ int mt7615_mac_write_txwi(struct mt7615_dev *dev, __le32 *txwi,
 	txwi[4] = 0;
 	txwi[6] = 0;
 
-	if (rate->idx >= 0 && rate->count &&
-	    !(info->flags & IEEE80211_TX_CTL_RATE_CTRL_PROBE)) {
+	if (is_mt6833(&dev->mt76) && mt6833_tx_mode >= 1 && mt6833_tx_mode <= 3 &&
+	    ieee80211_is_data_present(fc) && !multicast &&
+	    !(info->flags & IEEE80211_TX_CTL_USE_MINRATE)) {
+		u16 f_rate;
+
+		if (mt6833_tx_mode == 1)
+			f_rate = mphy->chandef.chan->band == NL80211_BAND_2GHZ ?
+				 0x004b : 0x0049;
+		else if (mt6833_tx_mode == 2)
+			f_rate = 0x0084;
+		else
+			f_rate = 0x0100;
+
+		txwi[2] |= cpu_to_le32(MT_TXD2_FIX_RATE | MT_TXD2_BA_DISABLE);
+		txwi[6] |= cpu_to_le32(MT_TXD6_FIXED_BW |
+				       FIELD_PREP(MT_TXD6_TX_RATE, f_rate));
+	} else if (rate->idx >= 0 && rate->count &&
+		   (!(info->flags & IEEE80211_TX_CTL_RATE_CTRL_PROBE) ||
+		    (is_mt6833(&dev->mt76) && mt6833_tx_mode == 4)) &&
+		   (!is_mt6833(&dev->mt76) || mt6833_tx_mode == 4 ||
+		    !ieee80211_is_data_present(fc) || multicast ||
+		    (info->flags & IEEE80211_TX_CTL_USE_MINRATE))) {
 		bool stbc = info->flags & IEEE80211_TX_CTL_STBC;
 		u8 bw;
 		u16 rateval = mt7615_mac_tx_rate_val(dev, mphy, rate, stbc,
@@ -826,6 +856,8 @@ int mt7615_mac_write_txwi(struct mt7615_dev *dev, __le32 *txwi,
 		struct ieee80211_hw *hw = mt76_hw(dev);
 
 		val = MT_TXD5_TX_STATUS_HOST | FIELD_PREP(MT_TXD5_PID, pid);
+		if (is_mt6833(&dev->mt76) && pid >= MT_PACKET_ID_FIRST)
+			val |= MT_TXD5_TX_STATUS_MCU;
 		if (!ieee80211_hw_check(hw, SUPPORTS_PS))
 			val |= MT_TXD5_SW_POWER_MGMT;
 		txwi[5] = cpu_to_le32(val);
@@ -857,7 +889,7 @@ int mt7615_mac_write_txwi(struct mt7615_dev *dev, __le32 *txwi,
 
 	val = FIELD_PREP(MT_TXD7_TYPE, fc_type) |
 	      FIELD_PREP(MT_TXD7_SUB_TYPE, fc_stype) |
-	      FIELD_PREP(MT_TXD7_SPE_IDX, 0x18);
+	      FIELD_PREP(MT_TXD7_SPE_IDX, is_mt6833(&dev->mt76) ? 0 : 0x18);
 	txwi[7] = cpu_to_le32(val);
 	if (!is_mmio) {
 		val = FIELD_PREP(MT_TXD8_L_TYPE, fc_type) |
@@ -937,6 +969,7 @@ void mt7615_mac_sta_poll(struct mt7615_dev *dev)
 		if (!msta->wcid.sta)
 			continue;
 
+		rcu_read_lock();
 		sta = container_of((void *)msta, struct ieee80211_sta,
 				   drv_priv);
 		for (i = 0; i < 4; i++) {
@@ -950,6 +983,7 @@ void mt7615_mac_sta_poll(struct mt7615_dev *dev)
 			ieee80211_sta_register_airtime(sta, tid, tx_cur,
 						       rx_cur);
 		}
+		rcu_read_unlock();
 	}
 }
 EXPORT_SYMBOL_GPL(mt7615_mac_sta_poll);
@@ -1091,26 +1125,18 @@ u32 mt7615_mac_get_sta_tid_sn(struct mt7615_dev *dev, int wcid, u8 tid)
 	return val & GENMASK(11, 0);
 }
 
-void mt7615_mac_set_rates(struct mt7615_phy *phy, struct mt7615_sta *sta,
-			  struct ieee80211_tx_rate *probe_rate,
-			  struct ieee80211_tx_rate *rates)
+static void mt7615_mac_apply_rates(struct mt7615_dev *dev,
+				   struct mt7615_sta *sta,
+				   struct mt7615_rate_desc *rdp,
+				   bool has_probe)
 {
 	int wcid = sta->wcid.idx, n_rates = sta->n_rates;
-	struct mt7615_dev *dev = phy->dev;
-	struct mt7615_rate_desc rd;
+	struct mt7615_rate_desc rd = *rdp;
 	u32 w5, w27, addr;
 	u16 idx = sta->vif->mt76.omac_idx;
 
-	if (!mt76_is_mmio(&dev->mt76)) {
-		mt7615_mac_queue_rate_update(phy, sta, probe_rate, rates);
-		return;
-	}
-
 	if (!mt76_poll(dev, MT_WTBL_UPDATE, MT_WTBL_UPDATE_BUSY, 0, 5000))
 		return;
-
-	memset(&rd, 0, sizeof(struct mt7615_rate_desc));
-	mt7615_mac_update_rate_desc(phy, sta, probe_rate, rates, &rd);
 
 	addr = mt7615_mac_wtbl_addr(dev, wcid);
 	w27 = mt76_rr(dev, addr + 27 * 4);
@@ -1163,7 +1189,51 @@ void mt7615_mac_set_rates(struct mt7615_phy *phy, struct mt7615_sta *sta,
 
 	sta->rate_count = 2 * MT7615_RATE_RETRY * n_rates;
 	sta->wcid.tx_info |= MT_WCID_TX_INFO_SET;
-	sta->rate_probe = !!probe_rate;
+	sta->rate_probe = has_probe;
+}
+
+void mt7615_mac_set_rates(struct mt7615_phy *phy, struct mt7615_sta *sta,
+			  struct ieee80211_tx_rate *probe_rate,
+			  struct ieee80211_tx_rate *rates)
+{
+	struct mt7615_dev *dev = phy->dev;
+	struct mt7615_rate_desc rd = {};
+
+	if (!mt76_is_mmio(&dev->mt76) || is_mt6833(&dev->mt76)) {
+		mt7615_mac_queue_rate_update(phy, sta, probe_rate, rates);
+		return;
+	}
+
+	mt7615_mac_update_rate_desc(phy, sta, probe_rate, rates, &rd);
+	mt7615_mac_apply_rates(dev, sta, &rd, !!probe_rate);
+}
+
+void mt7615_rate_work(struct work_struct *work)
+{
+	struct mt7615_wtbl_rate_desc *wrd, *wrd_next;
+	struct list_head wrd_list;
+	struct mt7615_dev *dev;
+
+	dev = container_of(work, struct mt7615_dev, rate_work);
+
+	INIT_LIST_HEAD(&wrd_list);
+	spin_lock_bh(&dev->mt76.lock);
+	list_splice_init(&dev->wrd_head, &wrd_list);
+	spin_unlock_bh(&dev->mt76.lock);
+
+	list_for_each_entry_safe(wrd, wrd_next, &wrd_list, node) {
+		struct mt7615_sta *sta = wrd->sta;
+		bool has_probe;
+
+		list_del(&wrd->node);
+		if (sta) {
+			has_probe = sta->rateset[wrd->rate.rateset].probe_rate.idx != -1;
+			mt7615_mutex_acquire(dev);
+			mt7615_mac_apply_rates(dev, sta, &wrd->rate, has_probe);
+			mt7615_mutex_release(dev);
+		}
+		kfree(wrd);
+	}
 }
 EXPORT_SYMBOL_GPL(mt7615_mac_set_rates);
 
@@ -1464,7 +1534,7 @@ static bool mt7615_mac_add_txs_skb(struct mt7615_dev *dev,
 	return !!skb;
 }
 
-static void mt7615_mac_add_txs(struct mt7615_dev *dev, void *data)
+void mt7615_mac_add_txs(struct mt7615_dev *dev, void *data)
 {
 	struct ieee80211_tx_info info = {};
 	struct ieee80211_sta *sta = NULL;
@@ -1512,6 +1582,7 @@ static void mt7615_mac_add_txs(struct mt7615_dev *dev, void *data)
 out:
 	rcu_read_unlock();
 }
+EXPORT_SYMBOL_GPL(mt7615_mac_add_txs);
 
 static void
 mt7615_txwi_free(struct mt7615_dev *dev, struct mt76_txwi_cache *txwi)
@@ -1557,7 +1628,7 @@ static void mt7615_mac_tx_free(struct mt7615_dev *dev, void *data, int len)
 	u8 i, count;
 
 	mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[MT_TXQ_PSD], false);
-	if (is_mt7615(&dev->mt76)) {
+	if (is_mt7615(&dev->mt76) || is_mt6833(&dev->mt76)) {
 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[MT_TXQ_BE], false);
 	} else {
 		for (i = 0; i < IEEE80211_NUM_ACS; i++)
@@ -1583,9 +1654,11 @@ static void mt7615_mac_tx_free(struct mt7615_dev *dev, void *data, int len)
 			mt7615_mac_tx_free_token(dev, le32_to_cpu(token[i]));
 	}
 
-	rcu_read_lock();
-	mt7615_mac_sta_poll(dev);
-	rcu_read_unlock();
+	if (!is_mt6833(&dev->mt76)) {
+		rcu_read_lock();
+		mt7615_mac_sta_poll(dev);
+		rcu_read_unlock();
+	}
 
 	mt76_worker_schedule(&dev->mt76.tx_worker);
 }
@@ -1615,12 +1688,46 @@ bool mt7615_rx_check(struct mt76_dev *mdev, void *data, int len)
 }
 EXPORT_SYMBOL_GPL(mt7615_rx_check);
 
+/*
+ * MT6833's receive descriptors (frames and events) have a fifth word, which the rest of the
+ * driver does not expect: drop it. Whether it is there is learnt from the first event, whose
+ * header's length field follows the descriptor.
+ */
+static void mt6833_rx_fixup(struct mt7615_dev *dev, struct sk_buff *skb,
+			    enum rx_pkt_type type)
+{
+	u32 len;
+	int l;
+
+	if (type != PKT_TYPE_RX_EVENT && type != PKT_TYPE_NORMAL &&
+	    type != PKT_TYPE_NORMAL_MCU)
+		return;
+
+	if (dev->rxd_dw4 < 0 && type == PKT_TYPE_RX_EVENT && skb->len >= 24) {
+		len = le32_get_bits(((__le32 *)skb->data)[0], MT_RXD0_LENGTH);
+		for (l = 20; l >= 16; l -= 4) {
+			u16 v = get_unaligned_le16(skb->data + l);
+
+			if (v == len - l || v == len) {
+				dev->rxd_dw4 = l == 20;
+				dev_dbg(dev->mt76.dev, "receive descriptors: %d bytes\n", l);
+				break;
+			}
+		}
+	}
+
+	if (dev->rxd_dw4 > 0 && skb->len >= 20) {
+		memmove(skb->data + 4, skb->data, 16);
+		skb_pull(skb, 4);
+	}
+}
+
 void mt7615_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 			 struct sk_buff *skb, u32 *info)
 {
 	struct mt7615_dev *dev = container_of(mdev, struct mt7615_dev, mt76);
 	__le32 *rxd = (__le32 *)skb->data;
-	__le32 *end = (__le32 *)&skb->data[skb->len];
+	__le32 *end;
 	enum rx_pkt_type type;
 	u16 flag;
 
@@ -1628,6 +1735,12 @@ void mt7615_queue_rx_skb(struct mt76_dev *mdev, enum mt76_rxq_id q,
 	flag = le32_get_bits(rxd[0], MT_RXD0_PKT_FLAG);
 	if (type == PKT_TYPE_RX_EVENT && flag == 0x1)
 		type = PKT_TYPE_NORMAL_MCU;
+
+	if (is_mt6833(mdev)) {
+		mt6833_rx_fixup(dev, skb, type);
+		rxd = (__le32 *)skb->data;
+	}
+	end = (__le32 *)&skb->data[skb->len];
 
 	switch (type) {
 	case PKT_TYPE_TXS:
@@ -2015,6 +2128,8 @@ void mt7615_pm_wake_work(struct work_struct *work)
 			mt76_worker_schedule(&mdev->sdio.txrx_worker);
 		} else {
 			local_bh_disable();
+			if (is_mt6833(mdev))
+				tasklet_schedule(&mdev->irq_tasklet);
 			mt76_for_each_q_rx(mdev, i)
 				napi_schedule(&mdev->napi[i]);
 			local_bh_enable();
@@ -2045,6 +2160,15 @@ void mt7615_pm_power_save_work(struct work_struct *work)
 						pm.ps_work.work);
 
 	delta = dev->pm.idle_timeout;
+	/*
+	 * MT6833: not while the firmware is starting. The firmware download's TX completions
+	 * schedule this work, and FW_START_REQ can take longer than the idle timeout to be
+	 * answered: firmware own then leaves the MCU in its ROM, and the start times out.
+	 */
+	if (is_mt6833(&dev->mt76) &&
+	    !test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state))
+		goto out;
+
 	if (test_bit(MT76_HW_SCANNING, &dev->mphy.state) ||
 	    test_bit(MT76_HW_SCHED_SCANNING, &dev->mphy.state))
 		goto out;
@@ -2062,8 +2186,12 @@ void mt7615_pm_power_save_work(struct work_struct *work)
 		goto out;
 	}
 
-	if (!mt7615_mcu_set_fw_ctrl(dev))
+	if (!mt7615_mcu_set_fw_ctrl(dev)) {
+		if (is_mt6833(&dev->mt76) &&
+		    test_bit(MT76_STATE_PM, &dev->mphy.state))
+			cancel_delayed_work(&dev->mphy.mac_work);
 		return;
+	}
 out:
 	queue_delayed_work(dev->mt76.wq, &dev->pm.ps_work, delta);
 }
@@ -2080,6 +2208,8 @@ void mt7615_mac_work(struct work_struct *work)
 
 	mt7615_mutex_acquire(phy->dev);
 
+	if (is_mt6833(&phy->dev->mt76))
+		mt7615_mac_sta_poll(phy->dev);
 	mt7615_update_survey(phy->dev);
 	if (++mphy->mac_work_count == 5) {
 		mphy->mac_work_count = 0;

@@ -117,7 +117,7 @@ mt7615_init_mac_chain(struct mt7615_dev *dev, int chain)
 		FIELD_PREP(MT_AGG_ARxCR_LIMIT(7), MT7615_RATE_RETRY - 1));
 
 	mt76_clear(dev, MT_DMA_RCFR0(chain), MT_DMA_RCFR0_MCU_RX_TDLS);
-	if (!mt7615_firmware_offload(dev)) {
+	if (!mt7615_firmware_offload(dev) || is_mt6833(&dev->mt76)) {
 		u32 mask, set;
 
 		mask = MT_DMA_RCFR0_MCU_RX_MGMT |
@@ -161,7 +161,7 @@ mt7615_mac_init(struct mt7615_dev *dev)
 		FIELD_PREP(MT_AGG_ARCR_RATE_DOWN_RATIO, 1) |
 		FIELD_PREP(MT_AGG_ARCR_RATE_UP_EXTRA_TH, 4));
 
-	for (i = 0; i < MT7615_WTBL_SIZE; i++)
+	for (i = 0; i < mt7615_wtbl_size(dev); i++)
 		mt7615_mac_wtbl_update(dev, i,
 				       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
 
@@ -171,7 +171,7 @@ mt7615_mac_init(struct mt7615_dev *dev)
 	mt76_wr(dev, MT_DMA_DCR0,
 		FIELD_PREP(MT_DMA_DCR0_MAX_RX_LEN, 3072) |
 		MT_DMA_DCR0_RX_VEC_DROP | MT_DMA_DCR0_DAMSDU_EN |
-		MT_DMA_DCR0_RX_HDR_TRANS_EN);
+		(is_mt6833(&dev->mt76) ? 0 : MT_DMA_DCR0_RX_HDR_TRANS_EN));
 	/* disable TDLS filtering */
 	mt76_clear(dev, MT_WF_PFCR, MT_WF_PFCR_TDLS_EN);
 	mt76_set(dev, MT_WF_MIB_SCR0, MT_MIB_SCR0_AGG_CNT_RANGE_EN);
@@ -200,6 +200,12 @@ mt7615_check_offload_capability(struct mt7615_dev *dev)
 				   WIPHY_FLAG_HAS_REMAIN_ON_CHANNEL |
 				   NL80211_FEATURE_P2P_GO_CTWIN |
 				   NL80211_FEATURE_P2P_GO_OPPPS;
+		if (is_mt6833(&dev->mt76)) {
+			dev->ops->set_rekey_data = NULL;
+			dev->ops->suspend = NULL;
+			dev->ops->resume = NULL;
+			dev->ops->set_wakeup = NULL;
+		}
 	} else {
 		dev->ops->hw_scan = NULL;
 		dev->ops->cancel_hw_scan = NULL;
@@ -348,8 +354,8 @@ mt7615_regd_notifier(struct wiphy *wiphy,
 		mt7615_dfs_init_radar_detector(phy);
 
 	if (mt7615_firmware_offload(phy->dev)) {
-		mt76_connac_mcu_set_channel_domain(mphy);
-		mt76_connac_mcu_set_rate_txpower(mphy);
+		mt7615_mcu_set_channel_domain(phy);
+		mt7615_mcu_set_rate_txpower(phy);
 	}
 
 	mt7615_mutex_release(dev);
@@ -402,7 +408,8 @@ mt7615_init_wiphy(struct ieee80211_hw *hw)
 	ieee80211_hw_set(hw, SINGLE_SCAN_ON_ALL_BANDS);
 	ieee80211_hw_set(hw, TX_STATUS_NO_AMPDU_LEN);
 	ieee80211_hw_set(hw, WANT_MONITOR_VIF);
-	ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
+	if (!is_mt6833(&phy->dev->mt76))
+		ieee80211_hw_set(hw, SUPPORTS_RX_DECAP_OFFLOAD);
 	ieee80211_hw_set(hw, SUPPORTS_VHT_EXT_NSS_BW);
 
 	if (is_mt7615(&phy->dev->mt76))
@@ -415,6 +422,42 @@ mt7615_init_wiphy(struct ieee80211_hw *hw)
 	phy->mt76->sband_5g.sband.vht_cap.cap |=
 			IEEE80211_VHT_CAP_MAX_A_MPDU_LENGTH_EXPONENT_MASK;
 }
+
+/*
+ * MT6833: what of MT7615's capabilities its radio does not have. LDPC: frames the AP codes with
+ * it do not arrive at all (on HT20, 40 and 80 against an iPhone, unicast data only got through
+ * with LDPC off), although MediaTek's driver advertises it; what the firmware needs to decode
+ * them is not found yet. 160 and 80+80 MHz: MT7615's alone. The bands are mt76's and, once
+ * registered, possibly mac80211's copies of them (VHT EXT NSS BW).
+ */
+void mt6833_cap_fixup(struct mt76_phy *mphy)
+{
+	struct wiphy *wiphy = mphy->hw->wiphy;
+	struct ieee80211_supported_band *sband[] = {
+		&mphy->sband_2g.sband, &mphy->sband_5g.sband,
+		wiphy->bands[NL80211_BAND_2GHZ], wiphy->bands[NL80211_BAND_5GHZ],
+	};
+	int i;
+
+	if (!is_mt6833(mphy->dev))
+		return;
+
+	for (i = 0; i < ARRAY_SIZE(sband); i++) {
+		if (!sband[i])
+			continue;
+		/*
+		 * No VHT for now: associated at 80 MHz, every frame sent wider than 20 MHz goes
+		 * unacknowledged (with HT at 40 MHz they get through), while receiving at 80 MHz
+		 * works. HT40 until the 80 MHz channel is right on the transmit side.
+		 */
+		sband[i]->vht_cap.vht_supported = false;
+		sband[i]->ht_cap.cap &= ~IEEE80211_HT_CAP_LDPC_CODING;
+		sband[i]->vht_cap.cap &= ~(IEEE80211_VHT_CAP_RXLDPC |
+					   IEEE80211_VHT_CAP_SHORT_GI_160 |
+					   IEEE80211_VHT_CAP_SUPP_CHAN_WIDTH_MASK);
+	}
+}
+EXPORT_SYMBOL_GPL(mt6833_cap_fixup);
 
 static void
 mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
@@ -430,6 +473,7 @@ mt7615_cap_dbdc_enable(struct mt7615_dev *dev)
 	dev->mphy.hw->wiphy->available_antennas_rx = dev->mphy.chainmask;
 	dev->mphy.hw->wiphy->available_antennas_tx = dev->mphy.chainmask;
 	mt76_set_stream_caps(&dev->mphy, true);
+	mt6833_cap_fixup(&dev->mphy);
 }
 
 static void
@@ -443,6 +487,7 @@ mt7615_cap_dbdc_disable(struct mt7615_dev *dev)
 	dev->mphy.hw->wiphy->available_antennas_rx = dev->chainmask;
 	dev->mphy.hw->wiphy->available_antennas_tx = dev->chainmask;
 	mt76_set_stream_caps(&dev->mphy, true);
+	mt6833_cap_fixup(&dev->mphy);
 }
 
 u32 mt7615_reg_map(struct mt7615_dev *dev, u32 addr)
@@ -642,11 +687,21 @@ void mt7615_init_device(struct mt7615_dev *dev)
 	init_waitqueue_head(&dev->reset_wait);
 	init_waitqueue_head(&dev->phy.roc_wait);
 
+	if (is_mt6833(&dev->mt76)) {
+		INIT_WORK(&dev->rate_work, mt7615_rate_work);
+		INIT_LIST_HEAD(&dev->wrd_head);
+	}
 	INIT_WORK(&dev->phy.roc_work, mt7615_roc_work);
 	timer_setup(&dev->phy.roc_timer, mt7615_roc_timer, 0);
 
 	mt7615_init_wiphy(hw);
 	dev->pm.idle_timeout = MT7615_PM_TIMEOUT;
+	/*
+	 * MT6833's firmware goes into deep sleep on its own when it is idle (it says so with
+	 * EVENT_ID_SLEEPY_INFO) and raises an exception on its way back if the host still owns the
+	 * WMAC: hand it over whenever the host is idle, as MediaTek's gen4m does.
+	 */
+	dev->pm.enable = is_mt6833(&dev->mt76);
 	dev->pm.stats.last_wake_event = jiffies;
 	dev->pm.stats.last_doze_event = jiffies;
 	mt7615_cap_dbdc_disable(dev);

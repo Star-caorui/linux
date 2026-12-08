@@ -24,6 +24,26 @@ static bool mt7615_dev_running(struct mt7615_dev *dev)
 	return phy && test_bit(MT76_STATE_RUNNING, &phy->mt76->state);
 }
 
+void mt6833_mac_set_rcfr(struct mt7615_dev *dev)
+{
+	u32 mask = MT_DMA_RCFR0_MCU_RX_MGMT |
+		   MT_DMA_RCFR0_MCU_RX_CTL_NON_BAR |
+		   MT_DMA_RCFR0_MCU_RX_CTL_BAR |
+		   MT_DMA_RCFR0_MCU_RX_BYPASS |
+		   MT_DMA_RCFR0_RX_DROPPED_UCAST |
+		   MT_DMA_RCFR0_RX_DROPPED_MCAST;
+	u32 set = FIELD_PREP(MT_DMA_RCFR0_RX_DROPPED_UCAST, 2) |
+		  FIELD_PREP(MT_DMA_RCFR0_RX_DROPPED_MCAST, 2);
+
+	if (is_mt6833(&dev->mt76)) {
+		mt76_rmw(dev, MT_DMA_RCFR0(0), mask, set);
+		mt76_set(dev, MT_TMAC_CTCR0,
+			 MT_TMAC_CTCR0_INS_DDLMT_VHT_SMPDU_EN |
+			 MT_TMAC_CTCR0_INS_DDLMT_EN);
+	}
+}
+EXPORT_SYMBOL_GPL(mt6833_mac_set_rcfr);
+
 static int mt7615_start(struct ieee80211_hw *hw)
 {
 	struct mt7615_dev *dev = mt7615_hw_dev(hw);
@@ -64,11 +84,11 @@ static int mt7615_start(struct ieee80211_hw *hw)
 	}
 
 	if (mt7615_firmware_offload(dev)) {
-		ret = mt76_connac_mcu_set_channel_domain(phy->mt76);
+		ret = mt7615_mcu_set_channel_domain(phy);
 		if (ret)
 			goto out;
 
-		ret = mt76_connac_mcu_set_rate_txpower(phy->mt76);
+		ret = mt7615_mcu_set_rate_txpower(phy);
 		if (ret)
 			goto out;
 	}
@@ -76,6 +96,7 @@ static int mt7615_start(struct ieee80211_hw *hw)
 	ret = mt7615_mcu_set_chan_info(phy, MCU_EXT_CMD(SET_RX_PATH));
 	if (ret)
 		goto out;
+	mt6833_mac_set_rcfr(dev);
 
 	set_bit(MT76_STATE_RUNNING, &phy->mt76->state);
 
@@ -99,6 +120,8 @@ static void mt7615_stop(struct ieee80211_hw *hw, bool suspend)
 	cancel_delayed_work_sync(&phy->mt76->mac_work);
 	timer_delete_sync(&phy->roc_timer);
 	cancel_work_sync(&phy->roc_work);
+	if (is_mt6833(&dev->mt76))
+		cancel_work_sync(&dev->rate_work);
 
 	cancel_delayed_work_sync(&dev->pm.ps_work);
 	cancel_work_sync(&dev->pm.wake_work);
@@ -200,7 +223,10 @@ static int mt7615_add_interface(struct ieee80211_hw *hw,
 		goto out;
 	}
 
-	idx = get_omac_idx(vif->type, dev->omac_mask);
+	if (is_mt6833(&dev->mt76) && !(dev->omac_mask & BIT(HW_BSSID_0)))
+		idx = HW_BSSID_0;
+	else
+		idx = get_omac_idx(vif->type, dev->omac_mask);
 	if (idx < 0) {
 		ret = -ENOSPC;
 		goto out;
@@ -208,7 +234,9 @@ static int mt7615_add_interface(struct ieee80211_hw *hw,
 	mvif->mt76.omac_idx = idx;
 
 	mvif->mt76.band_idx = ext_phy;
-	mvif->mt76.wmm_idx = vif->type != NL80211_IFTYPE_AP;
+	mvif->mt76.wmm_idx = is_mt6833(&dev->mt76) ?
+			     mvif->mt76.idx % MT7615_MAX_WMM_SETS :
+			     (vif->type != NL80211_IFTYPE_AP);
 	mvif->mt76.wcid = &mvif->sta.wcid;
 	if (ext_phy)
 		mvif->mt76.wmm_idx += 2;
@@ -237,6 +265,8 @@ static int mt7615_add_interface(struct ieee80211_hw *hw,
 	}
 
 	ret = mt7615_mcu_add_dev_info(phy, vif, true);
+	if (!ret)
+		mt6833_mac_set_rcfr(dev);
 out:
 	mt7615_mutex_release(dev);
 
@@ -317,6 +347,7 @@ int mt7615_set_channel(struct mt76_phy *mphy)
 		goto out;
 
 	mt7615_mac_reset_counters(phy);
+	mt6833_mac_set_rcfr(dev);
 	phy->noise = 0;
 	phy->chfreq = mt76_rr(dev, MT_CHFREQ(ext_phy));
 
@@ -357,6 +388,27 @@ static int mt7615_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	    !(key->flags & IEEE80211_KEY_FLAG_PAIRWISE))
 		return -EOPNOTSUPP;
 
+	/* MT6833: TKIP and CCMP through the firmware; mac80211 protects the rest */
+	if (is_mt6833(&dev->mt76)) {
+		if (vif->type != NL80211_IFTYPE_STATION ||
+		    (key->cipher != WLAN_CIPHER_SUITE_TKIP &&
+		     key->cipher != WLAN_CIPHER_SUITE_CCMP))
+			return -EOPNOTSUPP;
+
+		mt7615_mutex_acquire(dev);
+		if (cmd == SET_KEY) {
+			*wcid_keyidx = idx;
+			mt76_wcid_key_setup(&dev->mt76, wcid, key);
+		} else if (idx == *wcid_keyidx) {
+			*wcid_keyidx = -1;
+			mt76_wcid_key_setup(&dev->mt76, wcid, NULL);
+		}
+		err = mt6833_mcu_set_key(dev, vif, wcid, sta ? sta->addr : vif->bss_conf.bssid,
+					 key, cmd == SET_KEY);
+		mt7615_mutex_release(dev);
+		return err;
+	}
+
 	/* fall back to sw encryption for unsupported ciphers */
 	switch (key->cipher) {
 	case WLAN_CIPHER_SUITE_AES_CMAC:
@@ -392,7 +444,7 @@ static int mt7615_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	}
 
 	mt76_wcid_key_setup(&dev->mt76, wcid, key);
-	if (mt76_is_mmio(&dev->mt76))
+	if (mt76_is_mmio(&dev->mt76) && !is_mt6833(&dev->mt76))
 		err = mt7615_mac_wtbl_set_key(dev, wcid, key);
 	else
 		err = __mt7615_mac_wtbl_set_key(dev, wcid, key);
@@ -417,7 +469,7 @@ static int mt7615_set_sar_specs(struct ieee80211_hw *hw,
 		return err;
 
 	if (mt7615_firmware_offload(phy->dev))
-		return mt76_connac_mcu_set_rate_txpower(phy->mt76);
+		return mt7615_mcu_set_rate_txpower(phy);
 
 	return mt76_update_channel(phy->mt76);
 }
@@ -470,6 +522,12 @@ mt7615_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 
 	mt7615_mutex_acquire(dev);
 
+	if (is_mt6833(&dev->mt76)) {
+		err = mt6833_mcu_set_wmm(dev, vif, queue, params);
+		mt7615_mutex_release(dev);
+		return err;
+	}
+
 	queue = mt7615_lmac_mapping(dev, queue);
 	queue += mvif->wmm_idx * MT7615_MAX_WMM_SETS;
 	err = mt7615_mcu_set_wmm(dev, queue, params);
@@ -515,7 +573,8 @@ static void mt7615_configure_filter(struct ieee80211_hw *hw,
 			   MT_WF_RFCR_DROP_UNWANTED_CTL |
 			   MT_WF_RFCR_DROP_STBC_MULTI);
 
-	if (phy->n_beacon_vif || !mt7615_firmware_offload(dev))
+	if (phy->n_beacon_vif || !mt7615_firmware_offload(dev) ||
+	    is_mt6833(&dev->mt76))
 		phy->rxfilter &= ~MT_WF_RFCR_DROP_OTHER_BEACON;
 
 	MT76_FILTER(OTHER_BSS, MT_WF_RFCR_DROP_OTHER_TIM |
@@ -536,6 +595,7 @@ static void mt7615_configure_filter(struct ieee80211_hw *hw,
 		mt76_clear(dev, MT_WF_RFCR1(band), ctl_flags);
 	else
 		mt76_set(dev, MT_WF_RFCR1(band), ctl_flags);
+	mt6833_mac_set_rcfr(dev);
 
 	mt7615_mutex_release(dev);
 }
@@ -601,19 +661,41 @@ static void mt7615_bss_info_changed(struct ieee80211_hw *hw,
 		mt7615_mcu_set_protection(phy, vif, info->ht_operation_mode,
 					  info->use_cts_prot);
 
-	if (changed & BSS_CHANGED_PS)
-		mt76_connac_mcu_set_vif_ps(&dev->mt76, vif);
+	if (changed & BSS_CHANGED_PS) {
+		if (is_mt6833(&dev->mt76)) {
+			struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+			struct {
+				u8 bss_idx;
+				u8 ps_state;
+				u8 rsv[2];
+			} req = {
+				.bss_idx = mvif->mt76.idx,
+				.ps_state = vif->cfg.ps ? 2 : 0,
+			};
+
+			if (vif->type == NL80211_IFTYPE_STATION)
+				mt76_mcu_send_msg(&dev->mt76,
+						  MCU_CE_CMD(SET_PS_PROFILE),
+						  &req, sizeof(req), false);
+		} else {
+			mt76_connac_mcu_set_vif_ps(&dev->mt76, vif);
+		}
+	}
 
 	if ((changed & BSS_CHANGED_ARP_FILTER) &&
-	    mt7615_firmware_offload(dev)) {
+	    mt7615_firmware_offload(dev) && !is_mt6833(&dev->mt76)) {
 		struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
 
 		mt76_connac_mcu_update_arp_filter(&dev->mt76, &mvif->mt76,
 						  info);
 	}
 
-	if (changed & BSS_CHANGED_ASSOC)
-		mt7615_mac_set_beacon_filter(phy, vif, vif->cfg.assoc);
+	if (changed & BSS_CHANGED_ASSOC) {
+		if (is_mt6833(&dev->mt76))
+			mt6833_mcu_set_assoc(phy, vif);
+		else
+			mt7615_mac_set_beacon_filter(phy, vif, vif->cfg.assoc);
+	}
 
 	if (changed & BSS_CHANGED_MU_GROUPS)
 		 mt7615_update_mu_group(hw, vif, info);
@@ -668,6 +750,12 @@ int mt7615_mac_sta_add(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	err = mt7615_mcu_sta_add(&dev->phy, vif, sta, true);
 	if (err)
 		return err;
+	if (is_mt6833(mdev) && vif->type == NL80211_IFTYPE_STATION && !sta->tdls) {
+		err = mt6833_mcu_ch_privilege(phy, vif, true);
+		if (err)
+			return err;
+		mt6833_mac_set_rcfr(dev);
+	}
 
 	mt76_connac_power_save_sched(phy->mt76, &dev->pm);
 
@@ -691,8 +779,21 @@ void mt7615_mac_sta_remove(struct mt76_dev *mdev, struct ieee80211_vif *vif,
 	mt7615_mcu_sta_add(&dev->phy, vif, sta, false);
 	mt7615_mac_wtbl_update(dev, msta->wcid.idx,
 			       MT_WTBL_UPDATE_ADM_COUNT_CLEAR);
+	if (is_mt6833(mdev) && vif->type == NL80211_IFTYPE_STATION && !sta->tdls)
+		mt6833_mcu_ch_privilege(phy, vif, false);
 	if (vif->type == NL80211_IFTYPE_STATION && !sta->tdls)
 		mt7615_mcu_add_bss_info(phy, vif, sta, false);
+
+	if (is_mt6833(mdev)) {
+		struct mt7615_wtbl_rate_desc *wrd;
+
+		spin_lock_bh(&mdev->lock);
+		list_for_each_entry(wrd, &dev->wrd_head, node) {
+			if (wrd->sta == msta)
+				wrd->sta = NULL;
+		}
+		spin_unlock_bh(&mdev->lock);
+	}
 
 	spin_lock_bh(&mdev->sta_poll_lock);
 	if (!list_empty(&msta->wcid.poll_list))
@@ -726,7 +827,8 @@ static void mt7615_sta_rate_tbl_update(struct ieee80211_hw *hw,
 			break;
 	}
 	msta->n_rates = i;
-	if (mt76_connac_pm_ref(phy->mt76, &dev->pm)) {
+	if (!is_mt6833(&dev->mt76) &&
+	    mt76_connac_pm_ref(phy->mt76, &dev->pm)) {
 		mt7615_mac_set_rates(phy, msta, NULL, msta->rates);
 		mt76_connac_pm_unref(phy->mt76, &dev->pm);
 	}
@@ -814,6 +916,27 @@ mt7615_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	u16 ssn = params->ssn;
 	struct mt76_txq *mtxq;
 	int ret = 0;
+
+	/*
+	 * MT6833: receive block ack sessions are mt76's reordering alone (the station record allows
+	 * A-MPDUs); transmit aggregation is not done yet.
+	 */
+	if (is_mt6833(&dev->mt76)) {
+		switch (action) {
+		case IEEE80211_AMPDU_RX_START:
+			mt7615_mutex_acquire(dev);
+			mt76_rx_aggr_start(&dev->mt76, &msta->wcid, tid, ssn, params->buf_size);
+			mt7615_mutex_release(dev);
+			return 0;
+		case IEEE80211_AMPDU_RX_STOP:
+			mt7615_mutex_acquire(dev);
+			mt76_rx_aggr_stop(&dev->mt76, &msta->wcid, tid);
+			mt7615_mutex_release(dev);
+			return 0;
+		default:
+			return -EOPNOTSUPP;
+		}
+	}
 
 	if (!txq)
 		return -EINVAL;
@@ -1015,6 +1138,7 @@ mt7615_set_antenna(struct ieee80211_hw *hw, int radio_idx,
 	phy->mt76->chainmask = tx_ant;
 
 	mt76_set_stream_caps(phy->mt76, true);
+	mt6833_cap_fixup(phy->mt76);
 
 	mt7615_mutex_release(dev);
 
@@ -1311,6 +1435,9 @@ static void mt7615_set_rekey_data(struct ieee80211_hw *hw,
 				  struct cfg80211_gtk_rekey_data *data)
 {
 	struct mt7615_dev *dev = mt7615_hw_dev(hw);
+
+	if (is_mt6833(&dev->mt76))
+		return;
 
 	mt7615_mutex_acquire(dev);
 	mt76_connac_mcu_update_gtk_rekey(hw, vif, data);

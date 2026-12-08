@@ -51,6 +51,30 @@
 #define MT7663_ROM_PATCH		"mediatek/mt7663pr2h_rebb.bin"
 #define MT7663_FIRMWARE_N9		"mediatek/mt7663_n9_rebb.bin"
 
+/* connsys with A-die MT6631; the MT6635 one would be WIFI_RAM_CODE_soc2_2_1a_1.bin */
+#define MT6833_FIRMWARE_N9		"WIFI_RAM_CODE_soc2_2_1_1.bin"
+/* the board's calibration: nvdata's WIFI file without its 2-byte checksum */
+#define MT6833_NVRAM_SIZE		2048
+/* reply to CMD_ID_ACCESS_REG (0xc0) */
+#define MT6833_EVENT_ACCESS_REG		0x05
+/* MT6833's firmware tells the host it may sleep, with sequence numbers of its own */
+#define MT6833_EVENT_SLEEPY_INFO	0x07
+/* unsolicited TX status from the firmware when MT_TXD5_TX_STATUS_MCU is set */
+#define MT6833_EVENT_TX_DONE		0x0f
+/* MT6833's firmware log (EVENT_ID_DEBUG_MSG), when sent to the host */
+#define MT6833_EVENT_DEBUG_MSG		0x27
+/*
+ * A PDMA register the host marks before it hands the WMAC to the firmware; the firmware's deep
+ * sleep resets it, along with the TX rings' indices (MediaTek's CONN_DUMMY_CR)
+ */
+#define MT6833_DUMMY_CR			0x40a8
+#define MT6833_DUMMY_MAGIC		0x13
+#define MT6833_DUMMY_RESET		0x0f
+/* CONN_HIF_ON_LPCTL (MT_CONN_HIF_ON_LPCTL), for use before the register map is set up */
+#define MT6833_LPCTL			0x7000
+/* the connsys CPU sees its reserved memory (EMI) at this address */
+#define MT6833_EMI_BASE			0xf0000000
+
 #define MT7615_EEPROM_SIZE		1024
 #define MT7663_EEPROM_SIZE		1536
 #define MT7615_TOKEN_SIZE		4096
@@ -286,6 +310,23 @@ struct mt7615_dev {
 
 	struct mt76_connac_pm pm;
 	struct mt76_connac_coredump coredump;
+
+	/* MT6833: the NVRAM file's data, sent to the firmware at start */
+	u8 *nvram;
+	/* MT6833: receive descriptors have a fifth word (learnt from the first event) */
+	s8 rxd_dw4;
+	/* MT6833: the firmware takes the kernel's channel list and per-rate power limits */
+	bool single_sku;
+	/* MT6833: WMM parameters by mac80211 AC, for CE 0x1d */
+	struct ieee80211_tx_queue_params mt6833_wmm[IEEE80211_NUM_ACS];
+	u8 mt6833_wmm_valid;
+	/* MT6833: times the firmware came back from deep sleep */
+	u32 mt6833_deep_sleeps;
+	int mt6833_irq;
+	spinlock_t mt6833_irq_lock;
+	bool mt6833_irq_disabled;
+	u8 mt6833_ch_token;
+	bool mt6833_ch_active;
 };
 
 enum tx_pkt_queue_idx {
@@ -356,6 +397,7 @@ extern const u32 mt7663e_reg_map[__MT_BASE_MAX];
 extern const u32 mt7663_usb_sdio_reg_map[__MT_BASE_MAX];
 extern struct pci_driver mt7615_pci_driver;
 extern struct platform_driver mt7622_wmac_driver;
+extern struct platform_driver mt6833_wmac_driver;
 extern const struct mt76_testmode_ops mt7615_testmode_ops;
 
 #ifdef CONFIG_MT7622_WMAC
@@ -369,7 +411,15 @@ static inline int mt7622_wmac_init(struct mt7615_dev *dev)
 
 int mt7615_thermal_init(struct mt7615_dev *dev);
 int mt7615_mmio_probe(struct device *pdev, void __iomem *mem_base,
-		      int irq, const u32 *map);
+		      int irq, const u32 *map, u32 rev);
+#ifdef CONFIG_MT6833_WMAC
+int mt6833_wmac_init(struct mt7615_dev *dev);
+#else
+static inline int mt6833_wmac_init(struct mt7615_dev *dev)
+{
+	return 0;
+}
+#endif
 u32 mt7615_reg_map(struct mt7615_dev *dev, u32 addr);
 
 u32 mt7615_reg_map(struct mt7615_dev *dev, u32 addr);
@@ -398,14 +448,27 @@ bool mt7615_wait_for_mcu_init(struct mt7615_dev *dev);
 void mt7615_mac_set_rates(struct mt7615_phy *phy, struct mt7615_sta *sta,
 			  struct ieee80211_tx_rate *probe_rate,
 			  struct ieee80211_tx_rate *rates);
+void mt7615_rate_work(struct work_struct *work);
 void mt7615_pm_wake_work(struct work_struct *work);
 void mt7615_pm_power_save_work(struct work_struct *work);
 int mt7615_mcu_set_chan_info(struct mt7615_phy *phy, int cmd);
 int mt7615_mcu_set_wmm(struct mt7615_dev *dev, u8 queue,
 		       const struct ieee80211_tx_queue_params *params);
 void mt7615_mcu_rx_event(struct mt7615_dev *dev, struct sk_buff *skb);
+void mt7615_mac_add_txs(struct mt7615_dev *dev, void *data);
 int mt7615_mcu_rdd_send_pattern(struct mt7615_dev *dev);
 int mt7615_mcu_fw_log_2_host(struct mt7615_dev *dev, u8 ctrl);
+int mt7615_mcu_set_channel_domain(struct mt7615_phy *phy);
+int mt6833_mcu_set_assoc(struct mt7615_phy *phy, struct ieee80211_vif *vif);
+void mt6833_cap_fixup(struct mt76_phy *mphy);
+int mt6833_mcu_set_key(struct mt7615_dev *dev, struct ieee80211_vif *vif,
+		       struct mt76_wcid *wcid, const u8 *peer,
+		       struct ieee80211_key_conf *key, bool add);
+int mt6833_mcu_ch_privilege(struct mt7615_phy *phy, struct ieee80211_vif *vif, bool enable);
+void mt6833_mac_set_rcfr(struct mt7615_dev *dev);
+int mt6833_mcu_set_wmm(struct mt7615_dev *dev, struct ieee80211_vif *vif, u16 queue,
+		       const struct ieee80211_tx_queue_params *params);
+int mt7615_mcu_set_rate_txpower(struct mt7615_phy *phy);
 
 static inline bool mt7615_firmware_offload(struct mt7615_dev *dev)
 {
@@ -442,7 +505,11 @@ static inline u8 mt7615_lmac_mapping(struct mt7615_dev *dev, u8 ac)
 
 static inline u32 mt7615_tx_mcu_int_mask(struct mt7615_dev *dev)
 {
-	return MT_INT_TX_DONE(dev->mt76.q_mcu[MT_MCUQ_WM]->hw_idx);
+	u32 mask = MT_INT_TX_DONE(dev->mt76.q_mcu[MT_MCUQ_WM]->hw_idx);
+
+	if (is_mt6833(&dev->mt76))
+		mask |= MT_INT_TX_DONE(0);
+	return mask;
 }
 
 static inline unsigned long

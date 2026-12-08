@@ -6,7 +6,10 @@
  */
 
 #include <linux/firmware.h>
+#include <linux/of.h>
+#include <linux/soc/mediatek/mtk-connsys.h>
 #include "mt7615.h"
+#include "../dma.h"
 #include "mcu.h"
 #include "mac.h"
 #include "eeprom.h"
@@ -187,6 +190,8 @@ int mt7615_mcu_parse_response(struct mt76_dev *mdev, int cmd,
 		skb_pull(skb, sizeof(*rxd));
 		event = (struct mt76_connac_mcu_reg_event *)skb->data;
 		ret = (int)le32_to_cpu(event->val);
+		if (is_mt6833(mdev) && ret == -EAGAIN)
+			ret = -EILSEQ;
 	}
 
 	return ret;
@@ -205,6 +210,10 @@ mt7615_mcu_send_message(struct mt76_dev *mdev, struct sk_buff *skb,
 		qid = MT_MCUQ_WM;
 	else
 		qid = MT_MCUQ_FWDL;
+
+	if (is_mt6833(mdev) && qid == MT_MCUQ_WM &&
+	    mdev->q_mcu[qid]->queued >= mdev->q_mcu[qid]->ndesc / 2)
+		mt76_queue_tx_cleanup(dev, mdev->q_mcu[qid], false);
 
 	return mt76_tx_queue_skb_raw(dev, dev->mt76.q_mcu[qid], skb, 0);
 }
@@ -261,8 +270,10 @@ static int mt7615_mcu_drv_pmctrl(struct mt7615_dev *dev)
 
 	if (is_mt7663(mdev)) {
 		/* Clear firmware own via N9 eint */
-		mt76_wr(dev, MT_PCIE_DOORBELL_PUSH, MT_CFG_LPCR_HOST_DRV_OWN);
-		mt76_poll(dev, MT_CONN_ON_MISC, MT_CFG_LPCR_HOST_FW_OWN, 0, 3000);
+		if (!is_mt6833(mdev)) {
+			mt76_wr(dev, MT_PCIE_DOORBELL_PUSH, MT_CFG_LPCR_HOST_DRV_OWN);
+			mt76_poll(dev, MT_CONN_ON_MISC, MT_CFG_LPCR_HOST_FW_OWN, 0, 3000);
+		}
 
 		addr = MT_CONN_HIF_ON_LPCTL;
 	} else {
@@ -291,6 +302,40 @@ static int mt7615_mcu_drv_pmctrl(struct mt7615_dev *dev)
 	return 0;
 }
 
+/*
+ * MT6833: back from the firmware's deep sleep, the TX rings start over at index 0 (MediaTek's
+ * asicCheckDummyReg()); the firmware keeps the ring bases and the RX rings. The host only hands
+ * over the WMAC with nothing in flight, so what is left in the TX rings is done.
+ */
+static void mt6833_wfdma_check(struct mt7615_dev *dev)
+{
+	struct mt76_dev *mdev = &dev->mt76;
+	u32 val = mt76_rr(dev, MT6833_DUMMY_CR);
+	int i;
+
+	if (val == MT6833_DUMMY_MAGIC)
+		return;
+	if (val != MT6833_DUMMY_RESET)
+		dev_warn(mdev->dev, "PDMA dummy register %08x after sleep\n", val);
+
+	for (i = 0; i < __MT_TXQ_MAX; i++) {
+		struct mt76_queue *q = dev->mphy.q_tx[i];
+
+		if (q && (i == 0 || q != dev->mphy.q_tx[0])) {
+			mt76_queue_tx_cleanup(dev, q, true);
+			mt76_queue_reset(dev, q, true);
+		}
+	}
+	for (i = 0; i < __MT_MCUQ_MAX; i++) {
+		if (!mdev->q_mcu[i])
+			continue;
+		mt76_queue_tx_cleanup(dev, mdev->q_mcu[i], true);
+		mt76_queue_reset(dev, mdev->q_mcu[i], true);
+	}
+	dev->mt6833_deep_sleeps++;
+	mt76_wr(dev, MT6833_DUMMY_CR, MT6833_DUMMY_MAGIC);
+}
+
 static int mt7615_mcu_lp_drv_pmctrl(struct mt7615_dev *dev)
 {
 	struct mt76_phy *mphy = &dev->mt76.phy;
@@ -303,7 +348,10 @@ static int mt7615_mcu_lp_drv_pmctrl(struct mt7615_dev *dev)
 		goto out;
 
 	for (i = 0; i < MT7615_DRV_OWN_RETRY_COUNT; i++) {
-		mt76_wr(dev, MT_PCIE_DOORBELL_PUSH, MT_CFG_LPCR_HOST_DRV_OWN);
+		if (is_mt6833(&dev->mt76))
+			mt76_wr(dev, MT_CONN_HIF_ON_LPCTL, MT_CFG_LPCR_HOST_DRV_OWN);
+		else
+			mt76_wr(dev, MT_PCIE_DOORBELL_PUSH, MT_CFG_LPCR_HOST_DRV_OWN);
 		if (mt76_poll_msec(dev, MT_CONN_HIF_ON_LPCTL,
 				   MT_CFG_LPCR_HOST_FW_OWN, 0, 50))
 			break;
@@ -314,6 +362,8 @@ static int mt7615_mcu_lp_drv_pmctrl(struct mt7615_dev *dev)
 		err = -EIO;
 		goto out;
 	}
+	if (is_mt6833(&dev->mt76))
+		mt6833_wfdma_check(dev);
 	clear_bit(MT76_STATE_PM, &mphy->state);
 
 	pm->stats.last_wake_event = jiffies;
@@ -325,6 +375,37 @@ out:
 	return err;
 }
 
+static bool mt6833_dma_busy(struct mt7615_dev *dev)
+{
+	struct mt76_dev *mdev = &dev->mt76;
+	int i;
+
+	if (READ_ONCE(dev->mt6833_irq_disabled) ||
+	    test_bit(NAPI_STATE_SCHED, &mdev->tx_napi.state))
+		return true;
+
+	mt76_queue_tx_cleanup(dev, mdev->q_mcu[MT_MCUQ_WM], false);
+	if (mdev->q_mcu[MT_MCUQ_WM] && mdev->q_mcu[MT_MCUQ_WM]->queued)
+		return true;
+	if (dev->mphy.q_tx[0]) {
+		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[0], false);
+		if (dev->mphy.q_tx[0]->queued)
+			return true;
+	}
+
+	mt76_for_each_q_rx(mdev, i) {
+		struct mt76_queue *q = &mdev->q_rx[i];
+
+		if (test_bit(NAPI_STATE_SCHED, &mdev->napi[i].state))
+			return true;
+		if (q->queued &&
+		    (q->desc[q->tail].ctrl & cpu_to_le32(MT_DMA_CTL_DMA_DONE)))
+			return true;
+	}
+
+	return false;
+}
+
 static int mt7615_mcu_fw_pmctrl(struct mt7615_dev *dev)
 {
 	struct mt76_phy *mphy = &dev->mt76.phy;
@@ -334,15 +415,25 @@ static int mt7615_mcu_fw_pmctrl(struct mt7615_dev *dev)
 
 	mutex_lock(&pm->mutex);
 
+	if (is_mt6833(&dev->mt76) && !test_bit(MT76_STATE_PM, &mphy->state) &&
+	    mt6833_dma_busy(dev)) {
+		err = -EBUSY;
+		goto out;
+	}
+
 	if (mt76_connac_skip_fw_pmctrl(mphy, pm))
 		goto out;
 
 	mt7622_trigger_hif_int(dev, true);
 
 	addr = is_mt7663(&dev->mt76) ? MT_CONN_HIF_ON_LPCTL : MT_CFG_LPCR_HOST;
+	if (is_mt6833(&dev->mt76)) {
+		mt76_set_irq_mask(&dev->mt76, MT_INT_MASK_CSR, 0, 0);
+		mt76_wr(dev, MT6833_DUMMY_CR, MT6833_DUMMY_MAGIC);
+	}
 	mt76_wr(dev, addr, MT_CFG_LPCR_HOST_FW_OWN);
 
-	if (is_mt7622(&dev->mt76) &&
+	if ((is_mt7622(&dev->mt76) || is_mt6833(&dev->mt76)) &&
 	    !mt76_poll_msec(dev, addr, MT_CFG_LPCR_HOST_FW_OWN,
 			    MT_CFG_LPCR_HOST_FW_OWN, 3000)) {
 		dev_err(dev->mt76.dev, "Timeout for firmware own\n");
@@ -492,6 +583,13 @@ mt7615_mcu_roc_event(struct mt7615_dev *dev, struct sk_buff *skb)
 	else
 		mphy = &dev->mt76.phy;
 
+	if (is_mt6833(&dev->mt76) && event->req_type == 0) {
+		phy = mphy->priv;
+		phy->roc_grant = true;
+		wake_up(&phy->roc_wait);
+		return;
+	}
+
 	ieee80211_ready_on_channel(mphy->hw);
 
 	phy = mphy->priv;
@@ -544,6 +642,37 @@ mt7615_mcu_bss_event(struct mt7615_dev *dev, struct sk_buff *skb)
 		ieee80211_wake_queues(mphy->hw);
 }
 
+/* MT6833's firmware log (gen4m's EVENT_DEBUG_MSG), when fw_debug turns it on */
+static void
+mt6833_mcu_rx_debug_msg(struct mt7615_dev *dev, struct sk_buff *skb)
+{
+	struct {
+		__le16 id;
+		u8 type;	/* 3: text */
+		u8 flags;
+		__le32 value;
+		__le16 size;
+		u8 rsv[2];
+		u8 msg[];
+	} __packed *m;
+	int len;
+
+	skb_pull(skb, sizeof(struct mt7615_mcu_rxd));
+	if (skb->len < sizeof(*m))
+		return;
+	m = (void *)skb->data;
+	len = min_t(int, le16_to_cpu(m->size), skb->len - sizeof(*m));
+	if (m->type == 3) {
+		while (len && (m->msg[len - 1] == '\n' || !m->msg[len - 1]))
+			len--;
+		dev_info(dev->mt76.dev, "fw: %.*s\n", len, m->msg);
+	} else {
+		dev_info(dev->mt76.dev, "fw msg %u type %u value %08x: %*ph\n",
+			 le16_to_cpu(m->id), m->type, le32_to_cpu(m->value),
+			 min(len, 32), m->msg);
+	}
+}
+
 static void
 mt7615_mcu_rx_unsolicited_event(struct mt7615_dev *dev, struct sk_buff *skb)
 {
@@ -570,6 +699,77 @@ mt7615_mcu_rx_unsolicited_event(struct mt7615_dev *dev, struct sk_buff *skb)
 		mt76_connac_mcu_coredump_event(&dev->mt76, skb,
 					       &dev->coredump);
 		return;
+	case MT6833_EVENT_TX_DONE:
+		if (is_mt6833(&dev->mt76)) {
+			struct {
+				struct mt7615_mcu_rxd rxd;
+				u8 pid;
+				u8 status;
+				__le16 seqno;
+				u8 wlan_idx;
+				u8 tx_cnt;
+				__le16 rate;
+				u8 flag;
+				u8 tid;
+				u8 rsp_rate;
+				u8 rate_idx;
+				u8 bw;
+				u8 tx_pwr;
+				u8 flush_reason;
+				u8 rsv0;
+				__le32 tx_delay;
+				__le32 timestamp;
+				__le32 applied_flag;
+				__le32 raw_txs[7];
+			} __packed *ev = (void *)skb->data;
+
+			if (skb->len >= sizeof(*ev) && (ev->flag & BIT(1))) {
+				mt7615_mac_add_txs(dev, ev->raw_txs);
+			} else if (skb->len >= offsetof(typeof(*ev), raw_txs) &&
+				   ev->pid >= MT_PACKET_ID_FIRST &&
+				   ev->wlan_idx < MT7615_WTBL_SIZE) {
+				struct mt76_dev *mdev = &dev->mt76;
+				struct sk_buff_head list;
+				struct mt76_wcid *wcid;
+				struct sk_buff *tskb;
+
+				rcu_read_lock();
+				wcid = mt76_wcid_ptr(dev, ev->wlan_idx);
+				if (wcid) {
+					mt76_tx_status_lock(mdev, &list);
+					tskb = mt76_tx_status_skb_get(mdev, wcid,
+								      ev->pid, &list);
+					if (tskb) {
+						struct ieee80211_tx_info *info =
+							IEEE80211_SKB_CB(tskb);
+
+						if (!ev->status &&
+						    !(info->flags & IEEE80211_TX_CTL_NO_ACK))
+							info->flags |= IEEE80211_TX_STAT_ACK;
+						mt76_tx_status_skb_done(mdev, tskb, &list);
+					}
+					mt76_tx_status_unlock(mdev, &list);
+				}
+				rcu_read_unlock();
+			}
+		}
+		break;
+	case MT6833_EVENT_DEBUG_MSG:
+		if (is_mt6833(&dev->mt76))
+			mt6833_mcu_rx_debug_msg(dev, skb);
+		break;
+	case MT6833_EVENT_SLEEPY_INFO:
+		/*
+		 * the firmware wants to sleep: let it have the WMAC as soon as the host is idle
+		 * (MediaTek's gen4m sets firmware own on this), rather than only after the next
+		 * command, which may not come before the firmware sleeps on its own
+		 */
+		if (is_mt6833(&dev->mt76) &&
+		    skb->len > sizeof(struct mt7615_mcu_rxd) &&
+		    skb->data[sizeof(struct mt7615_mcu_rxd)] &&
+		    test_bit(MT76_STATE_MCU_RUNNING, &dev->mphy.state))
+			mt76_connac_power_save_sched(&dev->mphy, &dev->pm);
+		break;
 	default:
 		break;
 	}
@@ -590,6 +790,9 @@ void mt7615_mcu_rx_event(struct mt7615_dev *dev, struct sk_buff *skb)
 	    rxd->eid == MCU_EVENT_SCAN_DONE ||
 	    rxd->eid == MCU_EVENT_COREDUMP ||
 	    rxd->eid == MCU_EVENT_ROC ||
+	    (is_mt6833(&dev->mt76) && rxd->eid == MT6833_EVENT_TX_DONE) ||
+	    (is_mt6833(&dev->mt76) && rxd->eid == MT6833_EVENT_SLEEPY_INFO) ||
+	    (is_mt6833(&dev->mt76) && rxd->eid == MT6833_EVENT_DEBUG_MSG) ||
 	    !rxd->seq)
 		mt7615_mcu_rx_unsolicited_event(dev, skb);
 	else
@@ -1218,6 +1421,767 @@ mt7615_mcu_sta_uni_update_hdr_trans(struct mt7615_dev *dev,
 						    MCU_UNI_CMD(STA_REC_UPDATE));
 }
 
+/*
+ * MT6833: its firmware (CONNAC 1, MediaTek's gen4m with legacy commands) knows none of the unified
+ * commands: it does not answer UNI DEV_INFO_UPDATE and raises an exception later. gen4m activates
+ * a BSS with CMD_ID_BSS_ACTIVATE_CTRL (0x11); BSS info, station records and block ack go through
+ * CMD_ID_SET_BSS_INFO (0x12) and CMD_ID_UPDATE_STA_RECORD (0x13), which are not done yet: what
+ * needs them (association, AP mode) fails cleanly instead of reaching the firmware.
+ */
+static int mt6833_mcu_bss_activate(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+				   bool enable)
+{
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	struct {
+		u8 bss_idx;
+		u8 active;
+		u8 network_type;	/* 0: station (AIS), 1: P2P and AP */
+		u8 omac_idx;
+		u8 addr[ETH_ALEN];
+		u8 bmc_wlan_idx;	/* the WTBL entry for broadcast and management frames */
+		u8 rsv;
+	} __packed req = {
+		.bss_idx = mvif->mt76.idx,
+		.active = enable,
+		.network_type = vif->type == NL80211_IFTYPE_STATION && !vif->p2p ? 0 : 1,
+		.omac_idx = mvif->mt76.omac_idx,
+		.bmc_wlan_idx = mvif->sta.wcid.idx,
+	};
+
+	ether_addr_copy(req.addr, vif->addr);
+
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_CE_CMD(BSS_ACTIVATE_CTRL), &req,
+				 sizeof(req), false);
+}
+
+/*
+ * MT6833: BSS info and station records the way its firmware takes them (MediaTek's gen4m
+ * CMD_SET_BSS_INFO and CMD_UPDATE_STA_RECORD, legacy commands, as built for MT6833: SOC2_1X1,
+ * no 802.11ax), station mode only. A station record's index is its WTBL entry (mt76's wcid).
+ */
+#define MT6833_MEDIA_CONNECTED		0
+#define MT6833_MEDIA_DISCONNECTED	1
+#define MT6833_PHY_HR_DSSS		BIT(0)
+#define MT6833_PHY_ERP			BIT(1)
+#define MT6833_PHY_OFDM			BIT(3)
+#define MT6833_PHY_HT			BIT(4)
+#define MT6833_PHY_VHT			BIT(5)
+#define MT6833_STA_STATE_1		0
+#define MT6833_STA_STATE_3		2
+#define MT6833_STA_LEGACY_AP		(BIT(0) | BIT(6))
+#define MT6833_WTBL_NONE		0xff
+
+struct mt6833_bss_rlm {
+	u8 bss_idx;
+	u8 band;		/* 1: 2.4 GHz, 2: 5 GHz */
+	u8 primary_ch;
+	u8 sco;			/* 0: none, 1: secondary above, 3: below */
+	u8 erp_protect;
+	u8 ht_protect;
+	u8 gf_mode;
+	u8 rifs;
+	__le16 ht_op_info3;
+	__le16 ht_op_info2;
+	u8 ht_op_info1;
+	u8 short_preamble;
+	u8 short_slot;
+	u8 vht_width;		/* 0: 20/40 MHz, 1: 80, 2: 160 */
+	u8 vht_s1;
+	u8 vht_s2;
+	__le16 vht_basic_mcs;
+	u8 tx_nss;
+	u8 rx_nss;
+} __packed;
+
+struct mt6833_bss_info {
+	u8 bss_idx;
+	u8 conn_state;
+	u8 op_mode;		/* 0: infrastructure */
+	u8 ssid_len;
+	u8 ssid[32];
+	u8 bssid[ETH_ALEN];
+	u8 qbss;
+	u8 version;
+	__le16 op_rates;
+	__le16 basic_rates;
+	u8 ap_sta_idx;
+	u8 pad0;
+	__le16 fixed_rate;
+	u8 non_ht_basic_phy;
+	u8 auth_mode;
+	u8 enc_status;
+	u8 phy_types;
+	u8 wapi;
+	u8 ap_mode;
+	u8 bmc_wlan_idx;
+	u8 hidden_ssid;
+	u8 disconnect_threshold;
+	u8 iot_ap_act;
+	u8 pad1[2];
+	__le32 private_data;
+	struct mt6833_bss_rlm rlm;
+	u8 dbdc_band;
+	u8 wmm_set;
+	u8 dbdc_action;
+	u8 nss;
+	u8 pad2[2];
+	u8 he_op[3];
+	u8 bss_color;
+	__le16 he_basic_mcs;
+	u8 max_bssid_ind;
+	u8 mbssid_idx;
+	__le64 iot_ap_act64;
+	u8 pad3[4];
+} __packed;
+
+struct mt6833_sta_rec {
+	u8 sta_idx;
+	u8 sta_type;
+	u8 addr[ETH_ALEN];
+	__le16 aid;
+	__le16 listen_interval;
+	u8 bss_idx;
+	u8 phy_types;
+	__le16 rates;
+	__le16 basic_rates;
+	u8 qos;
+	u8 uapsd;
+	u8 state;
+	u8 mcs;
+	u8 mcs32;
+	u8 version;
+	u8 rx_mcs_mask[10];
+	__le16 rx_highest;
+	__le32 tx_rate_info;
+	__le16 ht_cap;
+	__le16 ht_ext_cap;
+	__le32 txbf_cap;
+	u8 ampdu_param;
+	u8 asel;
+	u8 rcpi;
+	u8 need_resp;
+	u8 uapsd_ac;
+	u8 uapsd_sp;
+	u8 wlan_idx;
+	u8 bmc_wlan_idx;
+	__le32 vht_cap;
+	__le16 vht_rx_mcs;
+	__le16 vht_rx_highest;
+	__le16 vht_tx_mcs;
+	__le16 vht_tx_highest;
+	u8 rts_policy;
+	u8 vht_op_mode;
+	u8 traffic_type;
+	u8 tx_gf;
+	u8 tx_sgi;
+	u8 tx_stbc;
+	__le16 fixed_rate;
+	u8 tx_ampdu;
+	u8 rx_ampdu;
+	u8 pad0[2];
+	__le32 fixed_phy_rate;
+	__le16 max_link_speed;
+	__le16 min_link_speed;
+	__le32 flags;
+	u8 tx_ba_size;
+	u8 rx_ba_size;
+	u8 ba_rsv[2];
+	__le16 pfmu_id;		/* 0xffff: none */
+	u8 txbf[30];		/* MU, ETxBF, sounding and iBF fields: unused */
+	u8 tx_amsdu_in_ampdu;
+	u8 rx_amsdu_in_ampdu;
+	u8 pad1[2];
+	__le32 tx_max_amsdu_len;
+	u8 pad2[32];
+} __packed;
+
+static_assert(sizeof(struct mt6833_bss_rlm) == 22);
+static_assert(sizeof(struct mt6833_bss_info) == 116);
+static_assert(sizeof(struct mt6833_sta_rec) == 168);
+
+/* mt76's rate tables (2.4 GHz: 1, 2, 5.5, 11, then OFDM 6..54; 5 GHz: OFDM) to gen4m's rate set */
+static u16 mt6833_rate_set(u32 mask, enum nl80211_band band)
+{
+	unsigned long m = mask;
+	u16 set = 0;
+	int i;
+
+	for_each_set_bit(i, &m, 12) {
+		int r = band == NL80211_BAND_2GHZ ? i : i + 4;
+
+		set |= BIT(r < 4 ? r : r + 2);
+	}
+	return set;
+}
+
+static u8 mt6833_phy_types(enum nl80211_band band, struct ieee80211_sta *sta)
+{
+	u8 set = band == NL80211_BAND_2GHZ ? MT6833_PHY_HR_DSSS | MT6833_PHY_ERP :
+					     MT6833_PHY_OFDM;
+
+	if (!sta || sta->deflink.ht_cap.ht_supported)
+		set |= MT6833_PHY_HT;
+	if (band != NL80211_BAND_2GHZ && (!sta || sta->deflink.vht_cap.vht_supported))
+		set |= MT6833_PHY_VHT;
+	return set;
+}
+
+/* gen4m's ENUM_PARAM_AUTH_MODE and ENUM_WEP_STATUS */
+#define MT6833_AUTH_OPEN		0
+#define MT6833_AUTH_WPA2		6
+#define MT6833_AUTH_WPA2_PSK		7
+#define MT6833_AUTH_WPA2_FT		8
+#define MT6833_AUTH_WPA2_FT_PSK		9
+#define MT6833_AUTH_WPA3_SAE		11
+#define MT6833_AUTH_WPA3_OWE		12
+#define MT6833_ENC_WEP			0
+#define MT6833_ENC_DISABLED		1
+#define MT6833_ENC_TKIP			4
+#define MT6833_ENC_CCMP			6
+#define MT6833_ENC_GCMP			8
+
+/*
+ * The firmware handles the port: with a protected BSS it passes the AP's EAPOL frames before
+ * the keys and expects the keys afterwards (mt6833_mcu_set_key()). Told the BSS is open, it
+ * drops the AP's unicast frames to the station from the start. Which AKM and cipher the
+ * station uses is not passed to drivers; the first of each the AP offers is what its RSN
+ * element starts with.
+ */
+static void mt6833_bss_security(struct ieee80211_bss_conf *conf, u8 *auth, u8 *enc)
+{
+	const struct element *rsn;
+	const u8 *p, *end;
+	u16 n;
+
+	*auth = MT6833_AUTH_OPEN;
+	*enc = MT6833_ENC_DISABLED;
+	if (!conf->bss || !(conf->bss->capability & WLAN_CAPABILITY_PRIVACY))
+		return;
+
+	*enc = MT6833_ENC_WEP;
+	rcu_read_lock();
+	rsn = ieee80211_bss_get_elem(conf->bss, WLAN_EID_RSN);
+	if (!rsn || rsn->datalen < 8)
+		goto out;
+	p = rsn->data + 6;		/* version, group cipher */
+	end = rsn->data + rsn->datalen;
+	n = get_unaligned_le16(p);
+	p += 2;
+	if (!n || p + 4 * n + 2 > end)
+		goto out;
+	switch (p[3]) {			/* the first pairwise cipher */
+	case 2:
+		*enc = MT6833_ENC_TKIP;
+		break;
+	case 8: case 9: case 10:
+		*enc = MT6833_ENC_GCMP;
+		break;
+	default:
+		*enc = MT6833_ENC_CCMP;
+		break;
+	}
+	p += 4 * n;
+	n = get_unaligned_le16(p);
+	p += 2;
+	*auth = MT6833_AUTH_WPA2_PSK;
+	if (!n || p + 4 > end)
+		goto out;
+	switch (p[3]) {			/* the first AKM */
+	case 1: case 5:
+		*auth = MT6833_AUTH_WPA2;
+		break;
+	case 3:
+		*auth = MT6833_AUTH_WPA2_FT;
+		break;
+	case 4:
+		*auth = MT6833_AUTH_WPA2_FT_PSK;
+		break;
+	case 8: case 9:
+		*auth = MT6833_AUTH_WPA3_SAE;
+		break;
+	case 18:
+		*auth = MT6833_AUTH_WPA3_OWE;
+		break;
+	}
+out:
+	rcu_read_unlock();
+}
+
+static void mt6833_mcu_fill_bss(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+				struct ieee80211_sta *sta, bool connected,
+				struct mt6833_bss_info *reqp)
+{
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
+	enum nl80211_band band = chandef->chan->band;
+	struct ieee80211_bss_conf *conf = &vif->bss_conf;
+	struct mt6833_bss_info req = {
+		.bss_idx = mvif->mt76.idx,
+		.conn_state = connected ? MT6833_MEDIA_CONNECTED : MT6833_MEDIA_DISCONNECTED,
+		.qbss = conf->qos,
+		.ap_sta_idx = sta ? ((struct mt7615_sta *)sta->drv_priv)->wcid.idx : MT6833_WTBL_NONE,
+		.fixed_rate = cpu_to_le16(band == NL80211_BAND_2GHZ ? 0x0000 : 0x004b),
+		.non_ht_basic_phy = band == NL80211_BAND_2GHZ ? 1 : 3,
+		.phy_types = mt6833_phy_types(band, sta),
+		.bmc_wlan_idx = mvif->sta.wcid.idx,
+		.wmm_set = mvif->mt76.wmm_idx,
+		.nss = 1,
+	};
+	struct mt6833_bss_rlm *rlm = &req.rlm;
+	int width = cfg80211_chandef_get_width(chandef);
+	u16 basic;
+
+	req.ssid_len = min_t(int, vif->cfg.ssid_len, sizeof(req.ssid));
+	memcpy(req.ssid, vif->cfg.ssid, req.ssid_len);
+	if (conf->bssid && !is_zero_ether_addr(conf->bssid))
+		ether_addr_copy(req.bssid, conf->bssid);
+	else if (sta)
+		ether_addr_copy(req.bssid, sta->addr);
+	basic = mt6833_rate_set(conf->basic_rates, band);
+	if (!basic)
+		basic = band == NL80211_BAND_2GHZ ? 0x000f : 0x0150;
+	req.basic_rates = cpu_to_le16(basic);
+	req.op_rates = sta && sta->deflink.supp_rates[band] ?
+		       cpu_to_le16(mt6833_rate_set(sta->deflink.supp_rates[band], band)) :
+		       req.basic_rates;
+
+	mt6833_bss_security(conf, &req.auth_mode, &req.enc_status);
+
+	rlm->bss_idx = req.bss_idx;
+	rlm->band = band == NL80211_BAND_2GHZ ? 1 : 2;
+	rlm->primary_ch = chandef->chan->hw_value;
+	if (width >= 40) {
+		int pos = (chandef->chan->center_freq - (chandef->center_freq1 - width / 2 + 10)) / 20;
+
+		rlm->sco = pos % 2 ? 3 : 1;
+		rlm->ht_op_info1 = rlm->sco | BIT(2);
+	}
+	if (width >= 80) {
+		rlm->vht_width = width == 80 ? 1 : 2;
+		rlm->vht_s1 = ieee80211_frequency_to_channel(chandef->center_freq1);
+	}
+	rlm->erp_protect = conf->use_cts_prot;
+	rlm->ht_protect = conf->ht_operation_mode & IEEE80211_HT_OP_MODE_PROTECTION;
+	rlm->short_preamble = conf->use_short_preamble;
+	rlm->short_slot = conf->use_short_slot;
+	rlm->tx_nss = 1;
+	rlm->rx_nss = 1;
+	*reqp = req;
+}
+
+static int mt6833_mcu_set_bss(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+			      struct ieee80211_sta *sta, bool connected)
+{
+	struct mt6833_bss_info req;
+
+	if (vif->type != NL80211_IFTYPE_STATION)
+		return -EOPNOTSUPP;
+	mt6833_mcu_fill_bss(phy, vif, sta, connected, &req);
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_CE_CMD(SET_BSS_INFO), &req, sizeof(req),
+				 false);
+}
+
+static void mt6833_mcu_fill_sta(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+				struct ieee80211_sta *sta, bool assoc,
+				struct mt6833_sta_rec *reqp)
+{
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	struct mt7615_sta *msta = (struct mt7615_sta *)sta->drv_priv;
+	enum nl80211_band band = phy->mt76->chandef.chan->band;
+	struct ieee80211_sta_ht_cap *ht = &sta->deflink.ht_cap;
+	struct ieee80211_sta_vht_cap *vht = &sta->deflink.vht_cap;
+	struct mt6833_sta_rec req = {
+		.sta_idx = msta->wcid.idx,
+		.sta_type = MT6833_STA_LEGACY_AP,
+		.aid = cpu_to_le16(vif->cfg.aid),
+		.bss_idx = mvif->mt76.idx,
+		.phy_types = mt6833_phy_types(band, sta),
+		.rates = cpu_to_le16(mt6833_rate_set(sta->deflink.supp_rates[band], band)),
+		.basic_rates = cpu_to_le16(mt6833_rate_set(vif->bss_conf.basic_rates, band)),
+		.qos = sta->wme,
+		.state = assoc ? MT6833_STA_STATE_3 : MT6833_STA_STATE_1,
+		.wlan_idx = msta->wcid.idx,
+		.bmc_wlan_idx = MT6833_WTBL_NONE,
+		.fixed_rate = cpu_to_le16(band == NL80211_BAND_2GHZ ? 0x0000 : 0x004b),
+		.pfmu_id = cpu_to_le16(0xffff),
+	};
+
+	ether_addr_copy(req.addr, sta->addr);
+	if (ht->ht_supported) {
+		req.mcs = ht->mcs.rx_mask[0];
+		req.mcs32 = ht->mcs.rx_mask[4] & 1;
+		memcpy(req.rx_mcs_mask, ht->mcs.rx_mask, sizeof(req.rx_mcs_mask));
+		req.rx_highest = ht->mcs.rx_highest;
+		req.ht_cap = cpu_to_le16(ht->cap);
+		req.ampdu_param = ht->ampdu_factor | ht->ampdu_density << 2;
+		/* as gen4m has it (ucAmpduTx/ucAmpduRx, on by default) */
+		req.tx_ampdu = 1;
+		req.rx_ampdu = 1;
+	}
+	req.rts_policy = 3; /* RTS_POLICY_LEGACY */
+	req.tx_sgi = 1;
+	req.tx_ba_size = 64;
+	req.rx_ba_size = 64;
+	if (vht->vht_supported) {
+		int width = cfg80211_chandef_get_width(&phy->mt76->chandef);
+		u8 bw = width >= 80 ? 2 : (width >= 40 ? 1 : 0);
+		u8 nss = max_t(u8, sta->deflink.rx_nss, 1);
+
+		req.vht_cap = cpu_to_le32(vht->cap);
+		req.vht_rx_mcs = vht->vht_mcs.rx_mcs_map;
+		req.vht_rx_highest = vht->vht_mcs.rx_highest;
+		req.vht_tx_mcs = vht->vht_mcs.tx_mcs_map;
+		req.vht_tx_highest = vht->vht_mcs.tx_highest;
+		req.vht_op_mode = bw | (((nss - 1) & 0x7) << 4);
+	}
+
+	if (!req.basic_rates)
+		req.basic_rates = cpu_to_le16(band == NL80211_BAND_2GHZ ? 0x000f : 0x0150);
+	if (!req.rates)
+		req.rates = req.basic_rates;
+	*reqp = req;
+}
+
+static int mt6833_mcu_set_sta(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+			      struct ieee80211_sta *sta, bool assoc)
+{
+	struct mt6833_sta_rec req;
+
+	mt6833_mcu_fill_sta(phy, vif, sta, assoc, &req);
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_CE_CMD(UPDATE_STA_RECORD), &req,
+				 sizeof(req), false);
+}
+
+static int mt6833_mcu_add_bss(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+			      struct ieee80211_sta *sta, bool enable)
+{
+	if (vif->type != NL80211_IFTYPE_STATION)
+		return enable ? -EOPNOTSUPP : 0;
+
+	return mt6833_mcu_set_bss(phy, vif, enable ? sta : NULL, enable && vif->cfg.assoc);
+}
+
+static int mt6833_mcu_add_sta(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+			      struct ieee80211_sta *sta, bool enable)
+{
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	struct {
+		u8 action;	/* 0: the station */
+		u8 sta_idx;
+		u8 bss_idx;
+		u8 rsv;
+	} __packed req = {
+		.bss_idx = mvif->mt76.idx,
+	};
+
+	if (!sta || vif->type != NL80211_IFTYPE_STATION)
+		return enable ? -EOPNOTSUPP : 0;
+	if (enable)
+		return mt6833_mcu_set_sta(phy, vif, sta, false);
+
+	req.sta_idx = ((struct mt7615_sta *)sta->drv_priv)->wcid.idx;
+	return mt76_mcu_send_msg(&phy->dev->mt76, MCU_CE_CMD(REMOVE_STA_RECORD), &req,
+				 sizeof(req), false);
+}
+
+/*
+ * MT6833, from bss_info_changed(BSS_CHANGED_ASSOC): the AP's station record with what the
+ * association brought (state 3, capabilities, AID), the BSS connected, and the power management
+ * told (MediaTek's CMD_INDICATE_PM_BSS_CONNECTED/ABORT).
+ */
+int mt6833_mcu_set_assoc(struct mt7615_phy *phy, struct ieee80211_vif *vif)
+{
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	struct mt76_dev *mdev = &phy->dev->mt76;
+	struct ieee80211_sta *sta;
+	struct {
+		u8 bss_idx;
+		u8 dtim;
+		__le16 aid;
+		__le16 beacon_int;
+		__le16 atim;
+		u8 uapsd;
+		u8 delivery_ac;
+		u8 trigger_ac;
+		u8 rsv;
+	} __packed conn = {
+		.bss_idx = mvif->mt76.idx,
+		.dtim = vif->bss_conf.dtim_period,
+		.aid = cpu_to_le16(vif->cfg.aid),
+		.beacon_int = cpu_to_le16(vif->bss_conf.beacon_int),
+	};
+	struct {
+		u8 bss_idx;
+		u8 rsv[3];
+	} __packed abort = {
+		.bss_idx = mvif->mt76.idx,
+	};
+	struct {
+		u8 bss_idx;
+		u8 ps_state;	/* 0: awake (CAM), 2: dynamic power save */
+		u8 rsv[2];
+	} __packed ps = {};
+	int ret;
+
+	if (vif->type != NL80211_IFTYPE_STATION)
+		return 0;
+
+	if (!vif->cfg.assoc) {
+		ret = mt6833_mcu_set_bss(phy, vif, NULL, false);
+		if (ret)
+			return ret;
+		return mt76_mcu_send_msg(mdev, MCU_CE_CMD(SET_BSS_ABORT), &abort, sizeof(abort),
+					 false);
+	}
+
+	{
+		struct mt6833_sta_rec sta_req;
+		struct mt6833_bss_info bss_req;
+
+		rcu_read_lock();
+		sta = vif->bss_conf.bssid ? ieee80211_find_sta(vif, vif->bss_conf.bssid) : NULL;
+		if (sta) {
+			mt6833_mcu_fill_sta(phy, vif, sta, true, &sta_req);
+			mt6833_mcu_fill_bss(phy, vif, sta, true, &bss_req);
+		}
+		rcu_read_unlock();
+		if (!sta)
+			return -ENOENT;
+
+		ret = mt76_mcu_send_msg(mdev, MCU_CE_CMD(UPDATE_STA_RECORD),
+					&sta_req, sizeof(sta_req), false);
+		if (ret)
+			return ret;
+		ret = mt76_mcu_send_msg(mdev, MCU_CE_CMD(SET_BSS_INFO),
+					&bss_req, sizeof(bss_req), false);
+		if (ret)
+			return ret;
+	}
+
+	ret = mt76_mcu_send_msg(mdev, MCU_CE_CMD(SET_BSS_CONNECTED), &conn, sizeof(conn),
+				false);
+	if (ret)
+		return ret;
+	/*
+	 * The power save profile, as gen4m sets it when it connects: mac80211 reports power save
+	 * (BSS_CHANGED_PS) only once the port is authorized, so nothing would tell the firmware
+	 * before. Awake until then.
+	 */
+	ps.bss_idx = mvif->mt76.idx;
+	ps.ps_state = vif->cfg.ps ? 2 : 0;
+	ret = mt76_mcu_send_msg(mdev, MCU_CE_CMD(SET_PS_PROFILE), &ps, sizeof(ps), false);
+	if (ret)
+		return ret;
+	mt6833_mcu_ch_privilege(phy, vif, false);
+	mt6833_mac_set_rcfr(phy->dev);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6833_mcu_set_assoc);
+
+/*
+ * MT6833: keys go to the firmware (gen4m's CMD_ID_ADD_REMOVE_KEY), which writes them to the
+ * WTBL and opens the port: the pairwise key in the AP's entry, the group key in the BSS's
+ * broadcast entry (gen4m: secPrivacySeekForBcEntry()), both with the AP's address.
+ */
+int mt6833_mcu_set_key(struct mt7615_dev *dev, struct ieee80211_vif *vif,
+		       struct mt76_wcid *wcid, const u8 *peer,
+		       struct ieee80211_key_conf *key, bool add)
+{
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	bool pairwise = key->flags & IEEE80211_KEY_FLAG_PAIRWISE;
+	struct {
+		u8 add;
+		u8 tx_key;
+		u8 key_type;		/* 1: pairwise */
+		u8 authenticator;
+		u8 peer[ETH_ALEN];
+		u8 bss_idx;
+		u8 cipher;		/* gen4m's CIPHER_SUITE_* */
+		u8 key_id;
+		u8 key_len;
+		u8 wlan_idx;
+		u8 mgmt_protection;
+		u8 key[32];
+		u8 rsc[16];
+	} __packed req = {
+		.add = add,
+		.tx_key = pairwise,
+		.key_type = pairwise,
+		.bss_idx = mvif->mt76.idx,
+		.key_id = key->keyidx,
+		.wlan_idx = wcid->idx,
+	};
+
+	switch (key->cipher) {
+	case WLAN_CIPHER_SUITE_TKIP:
+		req.cipher = 2;
+		break;
+	case WLAN_CIPHER_SUITE_CCMP:
+		req.cipher = 4;
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+	if (key->keylen > sizeof(req.key))
+		return -EINVAL;
+	if (peer)
+		ether_addr_copy(req.peer, peer);
+	if (add) {
+		req.key_len = key->keylen;
+		memcpy(req.key, key->key, key->keylen);
+	}
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(ADD_REMOVE_KEY), &req, sizeof(req),
+				 false);
+}
+
+int mt6833_mcu_ch_privilege(struct mt7615_phy *phy, struct ieee80211_vif *vif,
+			    bool enable)
+{
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	struct cfg80211_chan_def *chandef = &phy->mt76->chandef;
+	struct mt7615_dev *dev = phy->dev;
+	int width = cfg80211_chandef_get_width(chandef);
+	struct mt7615_roc_tlv req = {
+		.bss_idx = mvif->mt76.idx,
+		.active = !enable,
+	};
+	int ret;
+
+	if (!enable) {
+		if (!dev->mt6833_ch_active)
+			return 0;
+		dev->mt6833_ch_active = false;
+		req.token = dev->mt6833_ch_token;
+		return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_ROC),
+					 &req, sizeof(req), false);
+	}
+
+	if (!++dev->mt6833_ch_token)
+		dev->mt6833_ch_token = 1;
+	req.token = dev->mt6833_ch_token;
+	req.primary_chan = chandef->chan->hw_value;
+	req.band = chandef->chan->band == NL80211_BAND_2GHZ ? 1 : 2;
+	if (width >= 40) {
+		int pos = (chandef->chan->center_freq -
+			   (chandef->center_freq1 - width / 2 + 10)) / 20;
+
+		req.sco = pos % 2 ? 3 : 1;
+	}
+	if (width >= 80) {
+		req.width = width == 80 ? 1 : 2;
+		req.freq_seg1 = ieee80211_frequency_to_channel(chandef->center_freq1);
+	}
+	req.req_type = 0; /* CH_REQ_TYPE_JOIN */
+	req.max_interval = cpu_to_le32(5000);
+
+	phy->roc_grant = false;
+	dev->mt6833_ch_active = true;
+	ret = mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_ROC),
+				&req, sizeof(req), false);
+	if (ret) {
+		dev->mt6833_ch_active = false;
+		return ret;
+	}
+	if (!wait_event_timeout(phy->roc_wait, phy->roc_grant, HZ))
+		dev_warn(dev->mt76.dev, "join channel privilege timed out\n");
+	return 0;
+}
+EXPORT_SYMBOL_GPL(mt6833_mcu_ch_privilege);
+
+/* gen4m's CMD_UPDATE_WMM_PARMS: all four ACs at once, in its order BE, BK, VI, VO */
+int mt6833_mcu_set_wmm(struct mt7615_dev *dev, struct ieee80211_vif *vif, u16 queue,
+		       const struct ieee80211_tx_queue_params *params)
+{
+	static const u8 to_gen4m[IEEE80211_NUM_ACS] = {
+		[IEEE80211_AC_BE] = 0, [IEEE80211_AC_BK] = 1,
+		[IEEE80211_AC_VI] = 2, [IEEE80211_AC_VO] = 3,
+	};
+	struct mt7615_vif *mvif = (struct mt7615_vif *)vif->drv_priv;
+	struct {
+		struct {
+			__le16 cw_min;
+			__le16 cw_max;
+			__le16 txop;
+			__le16 aifsn;
+			u8 guard_time;
+			u8 acm;
+		} __packed ac[IEEE80211_NUM_ACS];
+		u8 bss_idx;
+		u8 qbss;
+		u8 wmm_set;
+		u8 rsv;
+	} __packed req = {
+		.bss_idx = mvif->mt76.idx,
+		.qbss = vif->bss_conf.qos,
+		.wmm_set = mvif->mt76.wmm_idx,
+	};
+	int i;
+
+	if (queue >= IEEE80211_NUM_ACS)
+		return -EINVAL;
+	dev->mt6833_wmm[queue] = *params;
+	dev->mt6833_wmm_valid |= BIT(queue);
+
+	for (i = 0; i < IEEE80211_NUM_ACS; i++) {
+		/* 802.11 defaults until mac80211 has set an AC */
+		static const struct ieee80211_tx_queue_params def[IEEE80211_NUM_ACS] = {
+			[IEEE80211_AC_VO] = { .aifs = 2, .cw_min = 3, .cw_max = 7, .txop = 47 },
+			[IEEE80211_AC_VI] = { .aifs = 2, .cw_min = 7, .cw_max = 15, .txop = 94 },
+			[IEEE80211_AC_BE] = { .aifs = 3, .cw_min = 15, .cw_max = 1023 },
+			[IEEE80211_AC_BK] = { .aifs = 7, .cw_min = 15, .cw_max = 1023 },
+		};
+		const struct ieee80211_tx_queue_params *p =
+			dev->mt6833_wmm_valid & BIT(i) ? &dev->mt6833_wmm[i] : &def[i];
+		u8 j = to_gen4m[i];
+
+		req.ac[j].cw_min = cpu_to_le16(p->cw_min);
+		req.ac[j].cw_max = cpu_to_le16(p->cw_max);
+		req.ac[j].txop = cpu_to_le16(p->txop);
+		req.ac[j].aifsn = cpu_to_le16(p->aifs);
+	}
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_EDCA_PARMS), &req, sizeof(req),
+				 false);
+}
+
+static int mt6833_mcu_ba(struct mt7615_dev *dev, struct ieee80211_ampdu_params *params,
+			 bool enable)
+{
+	return enable ? -EOPNOTSUPP : 0;
+}
+
+static int mt6833_mcu_add_beacon(struct mt7615_dev *dev, struct ieee80211_hw *hw,
+				 struct ieee80211_vif *vif, bool enable)
+{
+	return enable ? -EOPNOTSUPP : 0;
+}
+
+/* power save is the firmware's own (it reports EVENT_ID_SLEEPY_INFO) */
+static int mt6833_mcu_set_pm_state(struct mt7615_dev *dev, int band, int state)
+{
+	return 0;
+}
+
+static int mt6833_mcu_decap_offload(struct mt7615_dev *dev, struct ieee80211_vif *vif,
+				    struct ieee80211_sta *sta)
+{
+	return -EOPNOTSUPP;
+}
+
+static const struct mt7615_mcu_ops mt6833_update_ops = {
+	.add_beacon_offload = mt6833_mcu_add_beacon,
+	.set_pm_state = mt6833_mcu_set_pm_state,
+	.add_dev_info = mt6833_mcu_bss_activate,
+	.add_bss_info = mt6833_mcu_add_bss,
+	.add_tx_ba = mt6833_mcu_ba,
+	.add_rx_ba = mt6833_mcu_ba,
+	.sta_add = mt6833_mcu_add_sta,
+	.set_drv_ctrl = mt7615_mcu_lp_drv_pmctrl,
+	.set_fw_ctrl = mt7615_mcu_fw_pmctrl,
+	.set_sta_decap_offload = mt6833_mcu_decap_offload,
+};
+
 static const struct mt7615_mcu_ops uni_update_ops = {
 	.add_beacon_offload = mt7615_mcu_uni_add_beacon_offload,
 	.set_pm_state = mt7615_mcu_uni_ctrl_pm_state,
@@ -1532,6 +2496,31 @@ static int mt7615_mcu_cal_cache_apply(struct mt7615_dev *dev)
 				 sizeof(data), false);
 }
 
+static struct mtk_connsys *mt6833_connsys(struct mt7615_dev *dev)
+{
+	struct device_node *np;
+	struct mtk_connsys *cs;
+
+	np = of_parse_phandle(dev->mt76.dev->of_node, "mediatek,connsys", 0);
+	if (!np)
+		return ERR_PTR(-EINVAL);
+	cs = mtk_connsys_get(np);
+	of_node_put(np);
+	return cs;
+}
+
+/* MT6833: a region the firmware runs from connsys' reserved memory, copied there directly */
+static int mt6833_load_emi_region(struct mt7615_dev *dev, u32 addr, const u8 *data, u32 len)
+{
+	struct mtk_connsys *cs = mt6833_connsys(dev);
+
+	if (IS_ERR(cs))
+		return PTR_ERR(cs);
+	if (addr < MT6833_EMI_BASE)
+		return -EINVAL;
+	return mtk_connsys_emi_write(cs, addr - MT6833_EMI_BASE, data, len);
+}
+
 static int mt7663_load_n9(struct mt7615_dev *dev, const char *name)
 {
 	u32 offset = 0, override_addr = 0, flag = FW_START_DLYCAL;
@@ -1551,6 +2540,13 @@ static int mt7663_load_n9(struct mt7615_dev *dev, const char *name)
 		goto out;
 	}
 
+	/*
+	 * MT6833 calibrates on its first start: delaying the 5 GHz calibration until EEPROM data
+	 * arrives (FW_START_DLYCAL) is for efuse chips
+	 */
+	if (is_mt6833(&dev->mt76))
+		flag = 0;
+
 	hdr = (const void *)(fw->data + fw->size - FW_V3_COMMON_TAILER_SIZE);
 	dev_info(dev->mt76.dev, "N9 Firmware Version: %.10s, Build Time: %.15s\n",
 		 hdr->fw_ver, hdr->build_date);
@@ -1568,6 +2564,24 @@ static int mt7663_load_n9(struct mt7615_dev *dev, const char *name)
 						   buf->feature_set, false);
 		addr = le32_to_cpu(buf->img_dest_addr);
 		len = le32_to_cpu(buf->img_size);
+
+		if (offset + len > fw->size - FW_V3_COMMON_TAILER_SIZE -
+				   hdr->n_region * FW_V3_REGION_TAILER_SIZE) {
+			dev_err(dev->mt76.dev, "Invalid firmware region %d\n", i);
+			ret = -EINVAL;
+			goto out;
+		}
+
+		if (is_mt6833(&dev->mt76) &&
+		    (buf->feature_set & FW_FEATURE_DL_TO_EMI)) {
+			ret = mt6833_load_emi_region(dev, addr, fw->data + offset, len);
+			if (ret) {
+				dev_err(dev->mt76.dev, "Region %d to EMI: %d\n", i, ret);
+				goto out;
+			}
+			offset += len;
+			continue;
+		}
 
 		ret = mt76_connac_mcu_init_download(&dev->mt76, addr, len,
 						    mode);
@@ -1706,6 +2720,195 @@ static int mt7663_load_firmware(struct mt7615_dev *dev)
 	return 0;
 }
 
+/* the ROM patch is in place already (connsys copies it); the client-offload firmware */
+static int mt6833_load_firmware(struct mt7615_dev *dev)
+{
+	int ret;
+
+	if (mt76_get_field(dev, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY)) {
+		dev_err(dev->mt76.dev, "Firmware is already running\n");
+		return -EIO;
+	}
+
+	dev->fw_ver = MT7615_FIRMWARE_V3;
+	dev->mcu_ops = &mt6833_update_ops;
+
+	mt76_set(dev, MT_WPDMA_GLO_CFG, MT_WPDMA_GLO_CFG_BYPASS_TX_SCH);
+
+	ret = mt7663_load_n9(dev, MT6833_FIRMWARE_N9);
+	if (ret)
+		return ret;
+
+	if (!mt76_poll_msec(dev, MT_CONN_ON_MISC, MT_TOP_MISC2_FW_N9_RDY,
+			    MT_TOP_MISC2_FW_N9_RDY, 1500)) {
+		dev_err(dev->mt76.dev, "Timeout for initializing firmware (0x%08x)\n",
+			mt76_rr(dev, MT_CONN_ON_MISC));
+		return -EIO;
+	}
+
+	mt76_clear(dev, MT_WPDMA_GLO_CFG, MT_WPDMA_GLO_CFG_BYPASS_TX_SCH);
+
+	return 0;
+}
+
+/*
+ * MT6833: what the firmware says about itself (MediaTek's wlanQueryNicCapabilityV2(), right after
+ * the firmware start). What matters here is TAG_CAP_SINGLE_SKU: without it, the firmware takes the
+ * regulatory domain as sub-bands and knows no per-rate power limits.
+ */
+static int mt6833_mcu_get_nic_capability(struct mt7615_dev *dev)
+{
+	struct {
+		__le16 n_element;
+		u8 rsv[2];
+	} __packed *hdr;
+	DECLARE_BITMAP(tags, 64) = {};
+	struct sk_buff *skb;
+	int ret, i;
+
+	ret = mt76_mcu_send_and_get_msg(&dev->mt76, MCU_CE_QUERY(GET_NIC_CAPAB), NULL, 0,
+					true, &skb);
+	if (ret)
+		return ret;
+
+	skb_pull(skb, sizeof(struct mt7615_mcu_rxd));
+	hdr = (void *)skb->data;
+	if (skb->len < sizeof(*hdr)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	skb_pull(skb, sizeof(*hdr));
+
+	for (i = 0; i < le16_to_cpu(hdr->n_element); i++) {
+		struct {
+			__le32 type;
+			__le32 len;
+		} __packed *tlv = (void *)skb->data;
+		u32 type, len;
+
+		if (skb->len < sizeof(*tlv))
+			break;
+		type = le32_to_cpu(tlv->type);
+		len = le32_to_cpu(tlv->len);
+		skb_pull(skb, sizeof(*tlv));
+		if (skb->len < len)
+			break;
+
+		if (type < 64)
+			__set_bit(type, tags);
+		if (type == MT_NIC_CAP_SINGLE_SKU)
+			dev->single_sku = true;
+		skb_pull(skb, len);
+	}
+	dev_info(dev->mt76.dev, "firmware capabilities %*pbl, single SKU %d\n", 64, tags,
+		 dev->single_sku);
+out:
+	dev_kfree_skb(skb);
+	return ret;
+}
+
+/* MediaTek's regulatory classes for the channel sets of CMD_SET_DOMAIN_INFO */
+static u8 mt6833_reg_class(u8 ch)
+{
+	if (ch <= 13)
+		return 81;
+	if (ch == 14)
+		return 82;
+	if (ch <= 48)
+		return 115;
+	if (ch <= 64)
+		return 118;
+	if (ch <= 144)
+		return 121;
+	return 125;
+}
+
+/*
+ * MT6833 without single SKU: the regulatory domain as runs of channels (MediaTek's
+ * CMD_SET_DOMAIN_INFO, rlmDomainSendDomainInfoCmd()). Its firmware asserts in rlm/domain.c on
+ * the channel list of mt76_connac_mcu_set_channel_domain() (CMD_SET_DOMAIN_INFO_V2).
+ */
+static int mt6833_mcu_set_domain_info(struct mt7615_phy *phy)
+{
+	struct mt7615_dev *dev = phy->dev;
+	struct ieee80211_supported_band *sband[] = {
+		&phy->mt76->sband_2g.sband, &phy->mt76->sband_5g.sband,
+	};
+	struct mt6833_subband {
+		u8 reg_class;
+		u8 band;	/* 1: 2.4 GHz, 2: 5 GHz */
+		u8 span;	/* channel number step: 1 (5 MHz) or 4 (20 MHz) */
+		u8 first;
+		u8 num;
+		u8 dfs;
+		u8 rsv[2];
+	} __packed *s = NULL;
+	struct {
+		__le16 country;		/* alpha2[0] << 8 | alpha2[1] */
+		__le16 passive_scan;
+		struct mt6833_subband sub[6];
+		u8 bw_2g;	/* 0: 20/40 MHz, as MediaTek's driver */
+		u8 bw_5g;
+		u8 rsv[2];
+	} __packed req = {
+		.country = cpu_to_le16(dev->mt76.alpha2[0] << 8 | dev->mt76.alpha2[1]),
+	};
+	int b, i, n = 0;
+
+	for (b = 0; b < ARRAY_SIZE(sband); b++) {
+		for (i = 0; i < sband[b]->n_channels; i++) {
+			struct ieee80211_channel *chan = &sband[b]->channels[i];
+			u8 ch = chan->hw_value, class = mt6833_reg_class(ch);
+			bool dfs = chan->flags & IEEE80211_CHAN_RADAR;
+
+			/*
+			 * six sub-bands: 2.4 GHz and the five 5 GHz sets; channel 14 (802.11b
+			 * only, Japan) would take the room of one of them
+			 */
+			if ((chan->flags & IEEE80211_CHAN_DISABLED) || ch == 14)
+				continue;
+			if (s && s->reg_class == class && s->dfs == dfs &&
+			    ch == s->first + s->num * s->span) {
+				s->num++;
+				continue;
+			}
+			if (n == ARRAY_SIZE(req.sub)) {
+				dev_warn(dev->mt76.dev, "domain: no room for channel %u\n", ch);
+				continue;
+			}
+			s = &req.sub[n++];
+			s->reg_class = class;
+			s->band = b + 1;
+			s->span = b ? 4 : 1;
+			s->first = ch;
+			s->num = 1;
+			s->dfs = dfs;
+		}
+	}
+
+	return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_CHAN_DOMAIN), &req, sizeof(req),
+				 false);
+}
+
+int mt7615_mcu_set_channel_domain(struct mt7615_phy *phy)
+{
+	if (is_mt6833(&phy->dev->mt76) && !phy->dev->single_sku)
+		return mt6833_mcu_set_domain_info(phy);
+
+	return mt76_connac_mcu_set_channel_domain(phy->mt76);
+}
+EXPORT_SYMBOL_GPL(mt7615_mcu_set_channel_domain);
+
+int mt7615_mcu_set_rate_txpower(struct mt7615_phy *phy)
+{
+	/* without single SKU the firmware keeps the NVRAM's target powers */
+	if (is_mt6833(&phy->dev->mt76) && !phy->dev->single_sku)
+		return 0;
+
+	return mt76_connac_mcu_set_rate_txpower(phy->mt76);
+}
+EXPORT_SYMBOL_GPL(mt7615_mcu_set_rate_txpower);
+
 int mt7615_mcu_init(struct mt7615_dev *dev)
 {
 	static const struct mt76_mcu_ops mt7615_mcu_ops = {
@@ -1728,6 +2931,9 @@ int mt7615_mcu_init(struct mt7615_dev *dev)
 	case 0x7663:
 		ret = mt7663_load_firmware(dev);
 		break;
+	case 0x6833:
+		ret = mt6833_load_firmware(dev);
+		break;
 	default:
 		ret = mt7615_load_firmware(dev);
 		break;
@@ -1745,14 +2951,19 @@ int mt7615_mcu_init(struct mt7615_dev *dev)
 			return ret;
 	}
 
-	return mt7615_mcu_fw_log_2_host(dev, 0);
+	ret = mt7615_mcu_fw_log_2_host(dev, 0);
+	if (ret || !is_mt6833(&dev->mt76))
+		return ret;
+
+	return mt6833_mcu_get_nic_capability(dev);
 }
 EXPORT_SYMBOL_GPL(mt7615_mcu_init);
 
 void mt7615_mcu_exit(struct mt7615_dev *dev)
 {
 	mt7615_mcu_restart(&dev->mt76);
-	mt7615_mcu_set_fw_ctrl(dev);
+	if (!is_mt6833(&dev->mt76))
+		mt7615_mcu_set_fw_ctrl(dev);
 	skb_queue_purge(&dev->mt76.mcu.res_q);
 }
 EXPORT_SYMBOL_GPL(mt7615_mcu_exit);
@@ -1771,6 +2982,12 @@ int mt7615_mcu_set_eeprom(struct mt7615_dev *dev)
 	int eep_len, offset;
 
 	switch (mt76_chip(&dev->mt76)) {
+	case 0x6833:
+		/* the board's NVRAM file, whole; the firmware sends no answer */
+		if (!dev->nvram)
+			return 0;
+		return mt76_mcu_send_msg(&dev->mt76, MCU_CE_CMD(SET_NVRAM),
+					 dev->nvram, MT6833_NVRAM_SIZE, false);
 	case 0x7622:
 		eep_len = MT7622_EE_MAX - MT_EE_NIC_CONF_0;
 		offset = MT_EE_NIC_CONF_0;
@@ -2024,7 +3241,8 @@ static void mt7615_mcu_set_txpower_sku(struct mt7615_phy *phy, u8 *sku)
 	struct mt76_power_limits limits;
 	s8 *limits_array = (s8 *)&limits;
 	int n_chains = hweight8(mphy->antenna_mask);
-	int tx_power = hw->conf.power_level * 2;
+	int tx_power = (is_mt6833(mphy->dev) && hw->conf.power_level <= 0) ?
+		       40 : hw->conf.power_level * 2;
 	int i;
 	static const u8 sku_mapping[] = {
 #define SKU_FIELD(_type, _field) \

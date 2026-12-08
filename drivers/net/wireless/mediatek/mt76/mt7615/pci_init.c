@@ -16,7 +16,11 @@ static void mt7615_pci_init_work(struct work_struct *work)
 {
 	struct mt7615_dev *dev = container_of(work, struct mt7615_dev,
 					      mcu_work);
+	bool pm_ref = false;
 	int i, ret;
+
+	if (is_mt6833(&dev->mt76))
+		pm_ref = mt76_connac_pm_ref(&dev->mphy, &dev->pm);
 
 	ret = mt7615_mcu_init(dev);
 	for (i = 0; (ret == -EAGAIN) && (i < 10); i++) {
@@ -24,16 +28,21 @@ static void mt7615_pci_init_work(struct work_struct *work)
 		ret = mt7615_mcu_init(dev);
 	}
 
-	if (ret)
-		return;
+	if (!ret)
+		mt7615_init_work(dev);
 
-	mt7615_init_work(dev);
+	if (pm_ref)
+		mt76_connac_pm_unref(&dev->mphy, &dev->pm);
 }
 
 static int mt7615_init_hardware(struct mt7615_dev *dev)
 {
-	u32 addr = mt7615_reg_map(dev, MT_EFUSE_BASE);
 	int ret, idx;
+	u32 addr = 0;
+
+	/* MT6833: no efuse, and no remap window to reach it through */
+	if (!is_mt6833(&dev->mt76))
+		addr = mt7615_reg_map(dev, MT_EFUSE_BASE);
 
 	mt76_wr(dev, MT_INT_SOURCE_CSR, ~0);
 
@@ -42,7 +51,11 @@ static int mt7615_init_hardware(struct mt7615_dev *dev)
 	if (ret < 0)
 		return ret;
 
-	if (is_mt7663(&dev->mt76)) {
+	ret = mt6833_wmac_init(dev);
+	if (ret < 0)
+		return ret;
+
+	if (is_mt7663(&dev->mt76) && !is_mt6833(&dev->mt76)) {
 		/* Reset RGU */
 		mt76_clear(dev, MT_MCU_CIRQ_IRQ_SEL(4), BIT(1));
 		mt76_set(dev, MT_MCU_CIRQ_IRQ_SEL(4), BIT(1));
@@ -74,7 +87,7 @@ int mt7615_register_device(struct mt7615_dev *dev)
 	INIT_WORK(&dev->reset_work, mt7615_mac_reset_work);
 
 	/* init led callbacks */
-	if (IS_ENABLED(CONFIG_MT76_LEDS)) {
+	if (IS_ENABLED(CONFIG_MT76_LEDS) && !is_mt6833(&dev->mt76)) {
 		dev->mphy.leds.cdev.brightness_set = mt7615_led_set_brightness;
 		dev->mphy.leds.cdev.blink_set = mt7615_led_set_blink;
 	}
@@ -91,6 +104,8 @@ int mt7615_register_device(struct mt7615_dev *dev)
 				   ARRAY_SIZE(mt76_rates));
 	if (ret)
 		return ret;
+	/* registering sets the stream capabilities again, and mac80211 may copy the bands */
+	mt6833_cap_fixup(&dev->mphy);
 
 	ret = mt7615_thermal_init(dev);
 	if (ret)
@@ -118,6 +133,12 @@ void mt7615_unregister_device(struct mt7615_dev *dev)
 	mt7615_unregister_ext_phy(dev);
 	cancel_work_sync(&dev->reset_work);
 	mt76_unregister_device(&dev->mt76);
+	if (is_mt6833(&dev->mt76)) {
+		cancel_delayed_work_sync(&dev->pm.ps_work);
+		cancel_work_sync(&dev->pm.wake_work);
+		cancel_work_sync(&dev->rate_work);
+		mt7615_mcu_set_drv_ctrl(dev);
+	}
 	if (mcu_running)
 		mt7615_mcu_exit(dev);
 
