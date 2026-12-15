@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: MediaTek Functional Clock Controllers for MT6833
 
 maintainers:
-  - Betterr <51264180+Star-caorui@users.noreply.github.com>
+  - Rui Cao <i@udp0.com>
 
 description:
   The MediaTek functional clock controllers gate the clocks of the MT6833

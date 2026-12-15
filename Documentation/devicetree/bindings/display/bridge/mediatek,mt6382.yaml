@@ -7,7 +7,7 @@ $schema: http://devicetree.org/meta-schemas/core.yaml#
 title: MediaTek MT6382 MIPI DSI to MIPI DSI bridge with DSC
 
 maintainers:
-  - Betterr <51264180+Star-caorui@users.noreply.github.com>
+  - Rui Cao <i@udp0.com>
 
 description:
   The MT6382 receives uncompressed RGB888 video from a MIPI DSI host over up

@@ -17122,7 +17122,7 @@ S:	Maintained
 F:	drivers/nvmem/mt6323-efuse.c
 
 MEDIATEK MT6382 MIPI DSI BRIDGE DRIVER
-M:	Betterr <51264180+Star-caorui@users.noreply.github.com>
+M:	Rui Cao <i@udp0.com>
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/display/bridge/mediatek,mt6382.yaml
